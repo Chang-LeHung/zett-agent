@@ -16,7 +16,16 @@ import httpx
 import pytest
 
 from zett_agent.json_types import JsonValue
-from zett_agent.messages import AssistantMessage, SystemMessage, ToolCall, ToolMessage, UserMessage
+from zett_agent.messages import (
+    AssistantMessage,
+    ImageContent,
+    ImageUrlSource,
+    SystemMessage,
+    TextContent,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
 from zett_agent.model import (
     CacheMode,
     ModelEvent,
@@ -320,6 +329,130 @@ async def test_anthropic_keeps_its_cache_markers_native_tool_search_and_signed_t
     assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
     assert body["messages"][1]["content"][0]["signature"] == "sig-1"  # sent back unchanged
     assert provider.native_deferred_tools is True
+
+
+@pytest.mark.parametrize("provider_type", [AnthropicCompatibleProvider, AnthropicProvider, DeepSeekAnthropicProvider])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_a_parallel_tool_batch_is_answered_in_one_user_turn(provider_type, reverse):
+    """Both results must share the next turn, regardless of their completion order."""
+    wire = Wire(answer())
+    provider = provider_type(model="m", api_key="k", base_url="https://g.example", transport=wire.transport)
+    results = [
+        ToolMessage(tool_call_id="call-a", name="add", content="1"),
+        ToolMessage(tool_call_id="call-b", name="add", content="2"),
+    ]
+    if reverse:
+        results.reverse()
+    calls = AssistantMessage(tool_calls=(ToolCall("call-a", "add"), ToolCall("call-b", "add")))
+    history = (*HELLO, calls, *results)
+
+    final(await run(provider, *history, cache_mode=CacheMode.OFF))
+
+    rendered = wire.sent()["messages"]
+    assert [message["role"] for message in rendered] == ["user", "assistant", "user"]
+    assert rendered[2]["content"] == [
+        {"type": "tool_result", "tool_use_id": result.tool_call_id, "content": result.content, "is_error": False}
+        for result in results
+    ]
+
+
+async def test_a_merged_search_result_keeps_nested_references_and_the_final_cache_marker():
+    wire = Wire(answer())
+    provider = AnthropicProvider(model="m", api_key="k", transport=wire.transport)
+    tools = (
+        ToolDefinition("tool_search", "Find tools", {"type": "object"}, local_tool_search=True),
+        ToolDefinition("add", "Add", {"type": "object"}, deferred=True),
+    )
+    history = (
+        *HELLO,
+        AssistantMessage(tool_calls=(ToolCall("search", "tool_search"), ToolCall("add", "add"))),
+        ToolMessage(tool_call_id="search", name="tool_search", content='[{"name": "add"}]'),
+        ToolMessage(tool_call_id="add", name="add", content="1"),
+    )
+
+    final(await run(provider, *history, tools=tools, cache_mode=CacheMode.READ_WRITE))
+
+    rendered = wire.sent()["messages"]
+    assert [message["role"] for message in rendered] == ["user", "assistant", "user"]
+    assert rendered[2]["content"] == [
+        {
+            "type": "tool_result",
+            "tool_use_id": "search",
+            "content": [{"type": "tool_reference", "tool_name": "add"}],
+            "is_error": False,
+        },
+        {
+            "type": "tool_result",
+            "tool_use_id": "add",
+            "content": "1",
+            "is_error": False,
+            "cache_control": {"type": "ephemeral"},
+        },
+    ]
+
+
+async def test_tool_batches_stay_separate_and_images_follow_the_whole_batch():
+    wire = Wire(answer())
+    provider = AnthropicCompatibleProvider(
+        model="m", api_key="k", base_url="https://g.example", transport=wire.transport
+    )
+    calls = AssistantMessage(tool_calls=(ToolCall("call-a", "add"), ToolCall("call-b", "view")))
+    history = (
+        *HELLO,
+        calls,
+        ToolMessage(
+            tool_call_id="call-b",
+            name="view",
+            content=[TextContent(text="picture"), ImageContent(source=ImageUrlSource("https://example.com/image.png"))],
+        ),
+        ToolMessage(tool_call_id="call-a", name="add", content="failed", success=False),
+        AssistantMessage(tool_calls=(ToolCall("call-c", "add"),)),
+        ToolMessage(tool_call_id="call-c", name="add", content="3"),
+        UserMessage(content="continue"),
+    )
+
+    final(await run(provider, *history))
+
+    rendered = wire.sent()["messages"]
+    assert [message["role"] for message in rendered] == [
+        "user",
+        "assistant",
+        "user",
+        "user",
+        "assistant",
+        "user",
+        "user",
+    ]
+    assert rendered[2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "call-b", "content": "picture", "is_error": False},
+        {"type": "tool_result", "tool_use_id": "call-a", "content": "failed", "is_error": True},
+    ]
+    assert [block["type"] for block in rendered[3]["content"]] == ["text", "image"]
+    assert rendered[5]["content"][0]["tool_use_id"] == "call-c"
+    assert rendered[6]["content"] == [{"type": "text", "text": "continue"}]
+
+
+async def test_a_tool_result_does_not_join_a_question_before_it():
+    """A turn that already carries text is a question, not the place to append a result."""
+    wire = Wire(answer())
+    provider = AnthropicCompatibleProvider(
+        model="m", api_key="k", base_url="https://g.example", transport=wire.transport
+    )
+    history = (
+        *HELLO,
+        AssistantMessage(tool_calls=(ToolCall("call-a", "add"),)),
+        UserMessage(content="while you are there"),
+        ToolMessage(tool_call_id="call-a", name="add", content="1"),
+    )
+
+    final(await run(provider, *history))
+
+    rendered = wire.sent()["messages"]
+    assert [message["role"] for message in rendered] == ["user", "assistant", "user", "user"]
+    assert rendered[2]["content"] == [{"type": "text", "text": "while you are there"}]
+    assert rendered[3]["content"] == [
+        {"type": "tool_result", "tool_use_id": "call-a", "content": "1", "is_error": False}
+    ]
 
 
 async def test_replay_blocks_go_back_only_to_the_provider_that_wrote_them():

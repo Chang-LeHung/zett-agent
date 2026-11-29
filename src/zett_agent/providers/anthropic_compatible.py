@@ -307,6 +307,29 @@ def to_content_blocks(
             return []
 
 
+def _append_tool_result(messages: list[JsonValue], blocks: list[JsonObject]) -> None:
+    """Append a result to the preceding result-only user message, or start a new one.
+
+    Every ``tool_use`` in an assistant message must be answered in the message immediately after
+    it. The runtime appends one ToolMessage per call, in completion order; rendering each result
+    as a separate user message leaves part of a parallel batch too late for strict services.
+    Only a message made entirely of ``tool_result`` blocks is extended, never a question.
+    Adjacency in the rendered conversation defines the group; messages with no blocks are omitted.
+    """
+    last = messages[-1] if messages else None
+    content = last.get("content") if isinstance(last, dict) else None
+    if (
+        isinstance(last, dict)
+        and last.get("role") == "user"
+        and isinstance(content, list)
+        and content
+        and all(isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
+    ):
+        content.extend(blocks)
+        return
+    messages.append({"role": "user", "content": cast("list[JsonValue]", blocks)})
+
+
 def _anthropic_stop(finish_reason: str | None, details: Mapping[str, JsonValue], *, has_tool_calls: bool) -> StopInfo:
     """Build the stop of a Messages response from ``stop_reason`` and ``stop_details``.
 
@@ -678,7 +701,11 @@ class AnthropicCompatibleProvider(RetryingProvider):
         await self._client.close()
 
     def _messages(self, request: ModelRequest) -> tuple[list[JsonValue], list[str]]:
-        """Render the conversation as Messages turns, and collect the system prompt."""
+        """Render conversation messages and collect the system prompt.
+
+        Adjacent tool results share one user message, because together they answer one assistant
+        message and some services require the whole batch in the message immediately after it.
+        """
         messages: list[JsonValue] = []
         system: list[str] = []
         search_tool = local_tool_search_name(request.tools) if self.native_deferred_tools else None
@@ -689,7 +716,6 @@ class AnthropicCompatibleProvider(RetryingProvider):
             if isinstance(message, SystemMessage):
                 system.append(message.content)
                 continue
-            role = "assistant" if isinstance(message, AssistantMessage) else "user"
             blocks = to_content_blocks(
                 message,
                 provider=self.provider_name,
@@ -697,7 +723,12 @@ class AnthropicCompatibleProvider(RetryingProvider):
                 search_tool=search_tool if isinstance(message, ToolMessage) else None,
                 stale=self._stale_thinking,
             )
-            if blocks:
+            if not blocks:
+                continue
+            if isinstance(message, ToolMessage):
+                _append_tool_result(messages, blocks)
+            else:
+                role = "assistant" if isinstance(message, AssistantMessage) else "user"
                 messages.append({"role": role, "content": cast("list[JsonValue]", blocks)})
         return messages, system
 

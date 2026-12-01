@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from threading import RLock
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from ._agent.hooks import ExtensionHooksMixin
 from ._agent.lifecycle import RequestLifecycleMixin, final_answer
@@ -60,9 +60,13 @@ class AgentRunConfig:
             cache directive. Providers that cache automatically have no
             client-side write control, so they treat ``READ`` and
             ``READ_WRITE`` alike. See :class:`~zett_agent.model.CacheMode`.
+        steering_mode: ``"all"`` (default) adopts every queued steering message
+            together at the next model/tool boundary. ``"one"`` adopts one at a
+            time. Each message retains its own content, metadata and events.
 
     Raises:
-        ValueError: If an identity is empty or a session references itself.
+        ValueError: If an identity is empty, a session references itself, or
+            cache_mode or steering_mode is invalid.
 
     Examples:
         A root conversation needs only a session ID::
@@ -91,8 +95,11 @@ class AgentRunConfig:
     parent_session_id: str | None = None
     cache_key: str | None = None
     cache_mode: CacheMode = CacheMode.READ_WRITE
+    steering_mode: Literal["all", "one"] = "all"
 
     def __post_init__(self) -> None:
+        if self.steering_mode not in ("all", "one"):
+            raise ValueError("steering_mode must be 'all' or 'one'")
         if self.session_id is not None:
             normalized_session_id = self.session_id.strip()
             if not normalized_session_id:

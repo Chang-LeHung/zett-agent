@@ -87,3 +87,15 @@ needs a bounded follow-on model step. GoalExtension uses this to request more wo
 after review. Do not mutate the loop queue directly. Urgent user steering is a
 separate built-in channel and has priority over internal input. Neither mechanism
 interrupts an HTTP request in the middle of receiving a model response.
+
+By default, ``AgentRunConfig(steering_mode="all")`` adopts all steering messages
+waiting at the next completed model/tool boundary in arrival order, before one
+model request answers them together. Each remains a separate ``UserMessage`` in
+history, preserving images, attributes and persistence flags, and receives its
+own ``STEERING_STARTED`` and completion or interruption event. Messages arriving
+after selection wait for the next boundary. Set ``steering_mode="one"`` to keep
+the previous behavior of adopting one queued message per boundary.
+
+Acceptance into the inbox is not a transactional guarantee of delivery to
+history. Cancellation or a subscriber failure during adoption can leave part of
+a batch unrecorded; pending input is discarded when the request exits.

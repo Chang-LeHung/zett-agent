@@ -208,11 +208,11 @@ def test_steering_accept_and_final_selection_are_atomic_across_threads():
 
             def select(barrier=barrier, extension=extension, context=context):
                 barrier.wait()
-                return extension.select_next(context, lambda: False)
+                return extension.select_next_batch(context, lambda: False)
 
             producer, consumer = executor.submit(deliver), executor.submit(select)
             accepted, selected = producer.result(timeout=3), consumer.result(timeout=3)
-            assert accepted == (selected == UserMessage(content="urgent"))
+            assert accepted == (selected == (UserMessage(content="urgent"),))
             extension.close(context)
 
 

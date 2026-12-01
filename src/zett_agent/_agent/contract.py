@@ -189,15 +189,16 @@ class AgentContract(AgentPhaseTransitionMixin):
         async def _start_steering(
             self,
             context: AgentRunContext,
-            message: UserMessage,
+            messages: tuple[UserMessage, ...],
             pending_calls: Sequence[ToolCall] = (),
-            active_input: AgentMessage | UserMessage | None = None,
+            active_input: AgentMessage | tuple[UserMessage, ...] | None = None,
         ) -> None:
-            """Switch the request to a steering ``message`` that arrived while it was working.
+            """Switch the request to steering ``messages`` that arrived while it was working.
 
             ``pending_calls`` are tool calls the model asked for that will now not run; each gets a failed
             "superseded" result so the history stays valid. ``active_input`` is the input being worked on,
-            which is reported as interrupted. Then ``message`` is appended and the switch is announced.
+            which is reported as interrupted. Each message in the batch is appended and announced before
+            the next model request.
             """
             ...
 
@@ -232,12 +233,12 @@ class AgentContract(AgentPhaseTransitionMixin):
             context: AgentRunContext,
             calls: Sequence[ToolCall],
             parallel_tool_call: bool,
-            active_input: AgentMessage | UserMessage | None = None,
-        ) -> UserMessage | None:
+            active_input: AgentMessage | tuple[UserMessage, ...] | None = None,
+        ) -> tuple[UserMessage, ...]:
             """Run the tool calls of one model reply and append a result for each.
 
             Tools marked parallel run together first, then the rest one by one. Steering input that
             arrives in between skips the calls not yet started, each getting a failed result, and is
-            returned. Returns ``None`` when every call ran.
+            returned as a tuple. Returns an empty tuple when every call ran.
             """
             ...

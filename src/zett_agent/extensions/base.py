@@ -410,8 +410,10 @@ class AgentExtension(
     after MODEL_COMPLETED and every TOOL_COMPLETED/TOOL_FAILED, in READY. Urgent
     user input takes priority over internal input and the remaining tool calls.
     Those calls receive skipped ToolMessages [E] and TOOL_SKIPPED events before
-    the steering UserMessage [E] and STEERING_STARTED event. The loop then returns
-    to MODEL STEP with a fresh iteration budget. An active internal/steering input
+    steering UserMessages [E], each followed by its STEERING_STARTED event in
+    arrival order. By default all waiting steering messages enter the next model
+    request together; AgentRunConfig.steering_mode="one" reserves only the oldest.
+    The loop then returns to MODEL STEP with a fresh iteration budget. An active internal/steering input
     emits ``*_INTERRUPTED`` when superseded, or ``*_COMPLETED`` after a final answer.
 
     Extensions emit outward events with ``await context.emit(event)`` from an

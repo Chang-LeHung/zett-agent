@@ -45,11 +45,11 @@ class ToolRunnerMixin(AgentContract):
         context: AgentRunContext,
         calls: Sequence[ToolCall],
         parallel_tool_call: bool,
-        active_input: AgentMessage | UserMessage | None = None,
-    ) -> UserMessage | None:
+        active_input: AgentMessage | tuple[UserMessage, ...] | None = None,
+    ) -> tuple[UserMessage, ...]:
         """Run a model's tool calls, parallel ones together first, and stop at a steering message.
 
-        Returns the steering message that interrupted the batch, or None when every call ran.
+        Returns the steering messages that interrupted the batch, or an empty tuple when every call ran.
         """
         parallel_calls: list[ToolCall] = []
         serial_calls: list[ToolCall] = []
@@ -66,8 +66,8 @@ class ToolRunnerMixin(AgentContract):
 
         if parallel_calls:
             await self._execute_parallel_tools(context, parallel_calls)
-            steering = self._steering_extension.take(context)
-            if steering is not None:
+            steering = self._steering_extension.take_batch(context)
+            if steering:
                 await self._start_steering(context, steering, serial_calls, active_input)
                 return steering
 
@@ -106,19 +106,19 @@ class ToolRunnerMixin(AgentContract):
         self,
         context: AgentRunContext,
         calls: Sequence[ToolCall],
-        active_input: AgentMessage | UserMessage | None,
-    ) -> UserMessage | None:
+        active_input: AgentMessage | tuple[UserMessage, ...] | None,
+    ) -> tuple[UserMessage, ...]:
         """Run serial calls one at a time and stop at a steering boundary."""
         for index, call in enumerate(calls):
             await self._begin_tool_execution(context, [call])
             invocation = await self._invoke_tool(context, call)
             await self._finish_tool_execution(context)
             await self._finalize_tool(context, invocation)
-            steering = self._steering_extension.take(context)
-            if steering is not None:
+            steering = self._steering_extension.take_batch(context)
+            if steering:
                 await self._start_steering(context, steering, calls[index + 1 :], active_input)
                 return steering
-        return None
+        return ()
 
     async def _invoke_tool(self, context: AgentRunContext, call: ToolCall) -> _ToolInvocation:
         """Run only a handler concurrently; lifecycle hooks remain serialized."""

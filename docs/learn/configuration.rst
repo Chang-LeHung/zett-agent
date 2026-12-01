@@ -117,6 +117,13 @@ is a provider cache-routing hint, not history storage or tenant isolation.
 cache; see :doc:`providers` for how each adapter maps it.
 See :doc:`sessions` for durable conversations.
 
+``steering_mode="all"`` (the default) adopts all urgent user messages waiting at
+the next completed model/tool boundary together, in arrival order. They remain
+separate messages in history and share the next model request. Use
+``steering_mode="one"`` to adopt only the oldest waiting message per boundary.
+This policy belongs to ``AgentRunConfig``: when supplying a new config for a
+request, include your chosen mode again.
+
 Metadata is not a prompt
 ------------------------
 

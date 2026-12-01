@@ -172,7 +172,11 @@ msgstr "复用 ``session_id`` 即可指向同一个对话。省略 ``config`` �
 msgid "``request_id`` is an application correlation ID, **not an idempotency key**. Sending the same ID twice does not deduplicate work or tool side effects. ``parent_session_id`` identifies a delegated conversation, while ``cache_key`` is a provider cache-routing hint, not history storage or tenant isolation. ``cache_mode`` controls whether the request may extend the provider's prompt cache; see :doc:`providers` for how each adapter maps it. See :doc:`sessions` for durable conversations."
 msgstr "``request_id`` 是应用层的关联 ID，**而不是幂等键**\\ 。同一个 ID 发送两次不会对工作或工具副作用去重。\\ ``parent_session_id`` 标识被委派的对话，而 ``cache_key`` 只是提供商缓存路由的提示，既不是历史记录存储，也不是租户隔离。\\ ``cache_mode`` 控制该请求是否可以扩展提供商的提示缓存；各适配器如何映射见 :doc:`providers`\\ 。关于持久对话，参见 :doc:`sessions`\\ 。"
 
-#: ../../learn/configuration.rst:119
+#: ../../learn/configuration.rst:120
+msgid "``steering_mode=\"all\"`` (the default) adopts all urgent user messages waiting at the next completed model/tool boundary together, in arrival order. They remain separate messages in history and share the next model request. Use ``steering_mode=\"one\"`` to adopt only the oldest waiting message per boundary. This policy belongs to ``AgentRunConfig``: when supplying a new config for a request, include your chosen mode again."
+msgstr "``steering_mode=\"all\"``\\ （默认值）会在下一个模型或工具完成边界按接收顺序一起接纳所有等待中的紧急用户消息。它们在历史记录中仍是独立的消息，并共享下一次模型请求。使用 ``steering_mode=\"one\"`` 可以在每个边界只接纳最早的等待消息。此策略属于 ``AgentRunConfig``：为请求提供新配置时，需要再次指定所选模式。"
+
+#: ../../learn/configuration.rst:127
 msgid "Metadata is not a prompt"
 msgstr "metadata 并不是提示词"
 

@@ -36,7 +36,7 @@ from zett_agent.model import (
     ModelEvent,
     ModelResponse,
 )
-from zett_agent.tools.base import tool
+from zett_agent.tools.base import ToolExecutionMode, tool
 
 
 class ScriptedModel:
@@ -98,6 +98,117 @@ def test_steering_accepts_multimodal_user_message():
         ExternalEvent("steering_message", {"message": message}),
     )
     assert extension.take(context) == message
+    assert extension.take(context) is None
+    extension.close(context)
+
+
+@pytest.mark.parametrize("mode", ["all", "one"])
+@pytest.mark.parametrize("selection", ["take", "select_next"])
+def test_steering_batch_selection_preserves_order_and_leaves_later_arrivals(mode, selection):
+    extension = SteeringExtension()
+    config = AgentRunConfig("batch", steering_mode=mode)
+    context = AgentRunContext(config, AgentState(), {})
+    extension.open(context)
+    messages = [UserMessage(content=text) for text in ("first", "second", "later")]
+
+    def deliver(message):
+        assert extension.accept(config, ExternalEvent("steering_message", {"message": message}))
+
+    def select():
+        if selection == "take":
+            return extension.take_batch(context)
+        return extension.select_next_batch(context, lambda: False)
+
+    try:
+        deliver(messages[0])
+        deliver(messages[1])
+        assert select() == tuple(messages[:2] if mode == "all" else messages[:1])
+        deliver(messages[2])
+        assert select() == tuple(messages[2:] if mode == "all" else messages[1:2])
+        if mode == "one":
+            assert select() == (messages[2],)
+        assert select() == ()
+    finally:
+        extension.close(context)
+
+
+@pytest.mark.parametrize("mode", ["all", "one"])
+def test_legacy_selection_always_reserves_one_message(mode):
+    extension = SteeringExtension()
+    config = AgentRunConfig("legacy", steering_mode=mode)
+    context = AgentRunContext(config, AgentState(), {})
+    extension.open(context)
+    try:
+        for text in ("first", "second", "third"):
+            assert extension.accept(config, ExternalEvent("steering_message", {"content": text}))
+        assert extension.take(context) == UserMessage(content="first")
+        assert extension.select_next(context, lambda: False) == UserMessage(content="second")
+        assert extension.take(context) == UserMessage(content="third")
+        assert extension.take(context) is None
+        assert extension.select_next(context, lambda: False) is None
+    finally:
+        extension.close(context)
+
+
+def test_invalid_steering_mode_is_rejected():
+    assert AgentRunConfig().steering_mode == "all"
+    with pytest.raises(ValueError, match="steering_mode"):
+        AgentRunConfig(steering_mode="invalid")
+
+
+@pytest.mark.parametrize("mode", ["all", "one"])
+@pytest.mark.parametrize("boundary", ["answer", "model", "tool"])
+async def test_steering_batch_uses_one_model_request_and_preserves_each_message(tmp_path, mode, boundary):
+    first = UserMessage(content="first", attributes={"source": "reader"})
+    second = UserMessage(
+        content=[TextContent("second"), ImageContent(ImageUrlSource("https://example.com/image.png"))],
+        attributes={"source": "relay"},
+    )
+
+    class Inject(AgentExtension):
+        async def after_model(self, context, response):
+            if response.message.content == "initial" and boundary != "tool":
+                await context.publish(SteeringMessageEvent(first))
+                await context.publish(SteeringMessageEvent(second))
+
+        async def after_tool(self, context, call, result, error):
+            await context.publish(SteeringMessageEvent(first))
+            await context.publish(SteeringMessageEvent(second))
+
+    @tool(guidelines="Return a value.")
+    def record() -> str:
+        """Return a value."""
+        return "recorded"
+
+    calls = () if boundary == "answer" else (ToolCall("t", "record"),)
+    model = ScriptedModel(
+        AssistantMessage(content="initial", tool_calls=calls),
+        AssistantMessage(content="done"),
+        AssistantMessage(content="done second"),
+    )
+    persistence = SQLiteSessionExtension(tmp_path / "batch.db")
+    agent = await Agent.create(
+        model,
+        config=AgentRunConfig("s", steering_mode=mode),
+        tools=[record],
+        extensions=[Inject(), persistence],
+    )
+    try:
+        events = [event async for event in agent.stream("original")]
+        assert len(model.requests) == (2 if mode == "all" else 3)
+        if mode == "all":
+            assert model.requests[1].messages[-2:] == (first, second)
+        else:
+            assert model.requests[1].messages[-1] == first
+            assert model.requests[2].messages[-1] == second
+        for kind in (AgentEventType.STEERING_STARTED, AgentEventType.STEERING_COMPLETED):
+            assert [event.steering_message for event in events if event.type == kind] == [first, second]
+        assert not any(event.type == AgentEventType.STEERING_INTERRUPTED for event in events)
+        records = await persistence.list_raw_messages("s")
+        stored = [record.message for record in records if isinstance(record.message, UserMessage)]
+        assert stored == [UserMessage(content="original"), first, second]
+    finally:
+        await persistence.close()
 
 
 @pytest.mark.parametrize("boundary", ["model", "tool"])
@@ -216,6 +327,133 @@ async def test_new_steering_interrupts_previous_steering_without_false_completio
     ]
 
 
+async def test_external_thread_batch_skips_serial_tail_after_parallel_tools():
+    entered, release = asyncio.Event(), asyncio.Event()
+    executed = []
+
+    @tool(guidelines="Wait for input.")
+    async def parallel() -> str:
+        """Wait until both steering messages arrive."""
+        entered.set()
+        await release.wait()
+        return "finished"
+
+    @tool(guidelines="Record execution.", execution_mode=ToolExecutionMode.SERIAL)
+    def serial() -> str:
+        """Record whether the serial tail ran."""
+        executed.append(True)
+        return "ran"
+
+    model = ScriptedModel(
+        AssistantMessage(tool_calls=(ToolCall("p", "parallel"), ToolCall("s", "serial"))),
+        AssistantMessage(content="done"),
+    )
+    agent = await Agent.create(model, config=AgentRunConfig("threads"), tools=[parallel, serial])
+    run = asyncio.create_task(agent.run("original"))
+    await entered.wait()
+    for text in ("first", "second"):
+        assert await asyncio.to_thread(
+            agent.emit_external_event,
+            ExternalEvent("steering_message", {"content": text}),
+            config=AgentRunConfig("threads"),
+        )
+    release.set()
+    await run
+    assert executed == []
+    assert len(model.requests) == 2
+    assert model.requests[-1].messages[-2:] == (UserMessage(content="first"), UserMessage(content="second"))
+    results = [message for message in model.requests[-1].messages if isinstance(message, ToolMessage)]
+    assert [(result.tool_call_id, result.success) for result in results] == [("p", True), ("s", False)]
+    assert "Superseded" in results[-1].content
+
+
+async def test_batch_keeps_nonpersistent_message_in_context_but_not_storage(tmp_path):
+    first = UserMessage(content="temporary", persist=False, attributes={"source": "ephemeral"})
+    second = UserMessage(content="durable")
+
+    class Inject(AgentExtension):
+        async def after_model(self, context, response):
+            if response.message.content == "initial":
+                await context.publish(SteeringMessageEvent(first))
+                await context.publish(SteeringMessageEvent(second))
+
+    persistence = SQLiteSessionExtension(tmp_path / "flags.db")
+    model = ScriptedModel(AssistantMessage(content="initial"), AssistantMessage(content="done"))
+    agent = await Agent.create(model, config=AgentRunConfig("flags"), extensions=[Inject(), persistence])
+    try:
+        await agent.run("original")
+        assert model.requests[-1].messages[-2:] == (first, second)
+        records = await persistence.list_raw_messages("flags")
+        users = [record.message for record in records if isinstance(record.message, UserMessage)]
+        assert users == [UserMessage(content="original"), second]
+    finally:
+        await persistence.close()
+
+
+async def test_concurrent_sessions_keep_distinct_steering_modes():
+    entered = {name: asyncio.Event() for name in ("all", "one")}
+    release = asyncio.Event()
+    requests = {name: [] for name in entered}
+
+    class Model:
+        async def stream(self, request):
+            name = next(message.content for message in request.messages if isinstance(message, UserMessage))
+            requests[name].append(request)
+            if len(requests[name]) == 1:
+                entered[name].set()
+                await release.wait()
+            yield ModelEvent.completed(ModelResponse(AssistantMessage(content="done")))
+
+    agent = await Agent.create(Model())
+    runs = [asyncio.create_task(agent.run(name, config=AgentRunConfig(name, steering_mode=name))) for name in entered]
+    await asyncio.gather(*(event.wait() for event in entered.values()))
+    for name in entered:
+        for text in ("first", "second"):
+            assert agent.emit_external_event(
+                ExternalEvent("steering_message", {"content": text}), config=AgentRunConfig(name)
+            )
+    release.set()
+    await asyncio.gather(*runs)
+    assert len(requests["all"]) == 2
+    assert len(requests["one"]) == 3
+    assert requests["all"][1].messages[-2:] == (UserMessage(content="first"), UserMessage(content="second"))
+    assert requests["one"][1].messages[-1] == UserMessage(content="first")
+    assert requests["one"][2].messages[-1] == UserMessage(content="second")
+
+
+async def test_new_batch_interrupts_every_active_steering_message():
+    batches = (
+        (UserMessage(content="first"), UserMessage(content="second")),
+        (UserMessage(content="third"), UserMessage(content="fourth")),
+    )
+
+    class Inject(AgentExtension):
+        async def after_model(self, context, response):
+            if response.message.content == "initial":
+                batch = batches[0]
+            elif response.message.tool_calls:
+                batch = batches[1]
+            else:
+                return
+            for message in batch:
+                await context.publish(SteeringMessageEvent(message))
+
+    model = ScriptedModel(
+        AssistantMessage(content="initial"),
+        AssistantMessage(tool_calls=(ToolCall("skip", "unused"),)),
+        AssistantMessage(content="done"),
+    )
+    agent = await Agent.create(model, config=AgentRunConfig("s"), extensions=[Inject()])
+    events = [event async for event in agent.stream("original")]
+    assert [event.steering_message for event in events if event.type == AgentEventType.STEERING_INTERRUPTED] == list(
+        batches[0]
+    )
+    assert [event.steering_message for event in events if event.type == AgentEventType.STEERING_COMPLETED] == list(
+        batches[1]
+    )
+    assert model.requests[-1].messages[-2:] == batches[1]
+
+
 async def test_steering_waits_for_running_tool_then_redirects():
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -270,7 +508,8 @@ def test_steering_requires_a_user_message():
         SteeringMessageEvent(AgentMessage(content="internal"))
 
 
-async def test_steering_is_not_limited_by_internal_quota_and_resets_message_budget():
+@pytest.mark.parametrize("mode", ["all", "one"])
+async def test_steering_is_not_limited_by_internal_quota_and_resets_message_budget(mode):
     class Inject(AgentExtension):
         async def after_model(self, context, response):
             if response.message.content == "initial":
@@ -279,10 +518,19 @@ async def test_steering_is_not_limited_by_internal_quota_and_resets_message_budg
 
     model = ScriptedModel(AssistantMessage(content="initial"), *[AssistantMessage(content="done") for _ in range(10)])
     agent = await Agent.create(
-        model, config=AgentRunConfig("s"), extensions=[Inject()], max_internal_messages=0, max_iterations=1
+        model,
+        config=AgentRunConfig("s", steering_mode=mode),
+        extensions=[Inject()],
+        max_internal_messages=0,
+        max_iterations=1,
     )
     assert (await agent.run("original")).content == "done"
-    assert [request.messages[-1].content for request in model.requests] == ["original", *map(str, range(10))]
+    expected = ["original", "9"] if mode == "all" else ["original", *map(str, range(10))]
+    assert [request.messages[-1].content for request in model.requests] == expected
+    assert [message.content for message in model.requests[-1].messages if isinstance(message, UserMessage)] == [
+        "original",
+        *map(str, range(10)),
+    ]
 
 
 async def test_model_error_discards_pending_steering_and_allows_reuse():

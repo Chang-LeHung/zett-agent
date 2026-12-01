@@ -34,6 +34,12 @@ class SteeringExtension(AgentExtension):
     an in-flight model or tool. Unexecuted tool calls receive explicit skipped
     results before the new user message is appended. Internal messages remain
     queued until steering has been answered. No internal-message quota applies.
+    By default all messages waiting at a boundary are reserved together in arrival
+    order; ``AgentRunConfig.steering_mode="one"`` reserves only the oldest message.
+    Every reserved message keeps its own content, metadata and lifecycle events.
+    The runtime uses :meth:`take_batch` and :meth:`select_next_batch`;
+    :meth:`take` and :meth:`select_next` always reserve only one message,
+    independent of the configured policy.
 
     Examples:
         Usage::
@@ -106,13 +112,40 @@ class SteeringExtension(AgentExtension):
                     raise AgentProtocolError("Steering inbox is closed")
                 inbox.messages.append(event.message)
 
+    @staticmethod
+    def _take_batch(inbox: _Inbox) -> tuple[UserMessage, ...]:
+        """Reserve one snapshot under the caller's lock, preserving arrival order."""
+        count = len(inbox.messages) if inbox.context.config.steering_mode == "all" else min(1, len(inbox.messages))
+        return tuple(inbox.messages.popleft() for _ in range(count))
+
     def take(self, context: AgentRunContext) -> UserMessage | None:
-        """Poll after a model/tool call without closing an empty inbox."""
+        """Poll one message, independent of batching policy, without closing an empty inbox."""
         with self._lock:
             inbox = self._inboxes[context]
             return inbox.messages.popleft() if inbox.messages else None
 
     def select_next(self, context: AgentRunContext, reserve_other_input: Callable[[], bool]) -> UserMessage | None:
+        """Reserve one message or atomically close an idle inbox, independent of batching policy.
+
+        The callback runs under the steering lock; see :meth:`select_next_batch`
+        for its contract. It must not call back into steering or invoke hooks.
+        """
+        with self._lock:
+            inbox = self._inboxes[context]
+            if inbox.messages:
+                return inbox.messages.popleft()
+            if not reserve_other_input():
+                inbox.accepting = False
+            return None
+
+    def take_batch(self, context: AgentRunContext) -> tuple[UserMessage, ...]:
+        """Poll a batch after a model/tool call without closing an empty inbox."""
+        with self._lock:
+            return self._take_batch(self._inboxes[context])
+
+    def select_next_batch(
+        self, context: AgentRunContext, reserve_other_input: Callable[[], bool]
+    ) -> tuple[UserMessage, ...]:
         """Return only steering input; atomically close when no input remains.
 
         The caller owns other input and reserves it through a synchronous
@@ -124,7 +157,7 @@ class SteeringExtension(AgentExtension):
         with self._lock:
             inbox = self._inboxes[context]
             if inbox.messages:
-                return inbox.messages.popleft()
+                return self._take_batch(inbox)
             if not reserve_other_input():
                 inbox.accepting = False
-            return None
+            return ()

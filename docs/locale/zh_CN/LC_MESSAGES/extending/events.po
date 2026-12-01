@@ -100,6 +100,14 @@ msgstr "对一个已被接受的应答调用两次，不会让工具执行两次
 msgid "Use :doc:`../examples/approval` for run instructions and expected output. Protected subclass helper contracts are included on the :class:`~zett_agent.extensions.external.ExternalEventExtension` API page because extension authors need them, despite their underscore names."
 msgstr "运行说明和预期输出参见\\ :doc:`../examples/approval`\\ 。受保护的子类辅助方法契约会列在\\ :class:`~zett_agent.extensions.external.ExternalEventExtension`\\ 的 API 页面里，因为扩展作者需要它们，尽管它们的名字以下划线开头。"
 
+#: ../../extending/events.rst:91
+msgid "By default, ``AgentRunConfig(steering_mode=\"all\")`` adopts all steering messages waiting at the next completed model/tool boundary in arrival order, before one model request answers them together. Each remains a separate ``UserMessage`` in history, preserving images, attributes and persistence flags, and receives its own ``STEERING_STARTED`` and completion or interruption event. Messages arriving after selection wait for the next boundary. Set ``steering_mode=\"one\"`` to keep the previous behavior of adopting one queued message per boundary."
+msgstr "默认情况下，``AgentRunConfig(steering_mode=\"all\")`` 会在下一个模型或工具完成边界按接收顺序接纳所有等待中的 steering 消息，并在同一次模型请求中处理它们。每条消息在历史记录中仍是独立的 ``UserMessage``，保留图片、属性和持久化标志，并分别收到 ``STEERING_STARTED`` 以及完成或中断事件。选取之后到达的消息等待下一个边界。设置 ``steering_mode=\"one\"`` 可以保留每个边界只接纳一条等待消息的原有行为。"
+
+#: ../../extending/events.rst:100
+msgid "Acceptance into the inbox is not a transactional guarantee of delivery to history. Cancellation or a subscriber failure during adoption can leave part of a batch unrecorded; pending input is discarded when the request exits."
+msgstr "收件箱接受消息并不保证消息会以事务方式写入历史记录。接纳过程中的取消或订阅者失败可能使批次中的部分消息未被记录；请求退出时会丢弃待处理的输入。"
+
 #: ../../extending/events.rst:83
 msgid "Internal continuation versus user steering"
 msgstr "internal continuation 与 user steering"

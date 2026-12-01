@@ -28,8 +28,8 @@ _INPUT_EVENTS = {
 class _LoopState:
     """What the loop carries from one model call to the next."""
 
-    #: The steering or internal message being worked on, or None while working on the user's input.
-    active_input: AgentMessage | UserMessage | None = None
+    #: The steering batch or internal message being worked on, or None while working on the user's input.
+    active_input: AgentMessage | tuple[UserMessage, ...] | None = None
     #: Model calls spent on the current input; the budget is ``max_iterations``.
     message_iterations: int = 0
     #: Internal messages taken up so far in this request; the budget is ``max_internal_messages``.
@@ -93,7 +93,7 @@ class TurnLoopMixin(AgentContract):
         # decides whether the request continues with new input.
         await self._broadcast("after_turn", context, answer)
         steering, next_input = self._select_pending_input(context)
-        if steering is not None:
+        if steering:
             await self._start_steering(context, steering)
             loop.active_input = steering
             loop.message_iterations = 0
@@ -124,8 +124,8 @@ class TurnLoopMixin(AgentContract):
         loop: _LoopState,
     ) -> None:
         """Run the tools a model asked for, or skip them when steering arrived first, and close the turn."""
-        steering = self._steering_extension.take(context)
-        if steering is not None:
+        steering = self._steering_extension.take_batch(context)
+        if steering:
             await self._start_steering(context, steering, message.tool_calls, loop.active_input)
             # Steering skipped the requested tools; their skipped results are
             # appended, so the turn closes before the next turn begins.
@@ -136,11 +136,11 @@ class TurnLoopMixin(AgentContract):
 
         steering = await self._execute_tools(context, message.tool_calls, parallel_tool_call, loop.active_input)
         await self._broadcast("after_turn", context, message)
-        if steering is not None:
+        if steering:
             loop.active_input = steering
             loop.message_iterations = 0
 
-    def _select_pending_input(self, context: AgentRunContext) -> tuple[UserMessage | None, AgentMessage | None]:
+    def _select_pending_input(self, context: AgentRunContext) -> tuple[tuple[UserMessage, ...], AgentMessage | None]:
         """Reserve steering first, or internal input, without a queue-closing race."""
         internal: AgentMessage | None = None
 
@@ -149,33 +149,31 @@ class TurnLoopMixin(AgentContract):
             internal = self._internal_message_extension.next_message(context)
             return internal is not None
 
-        steering = self._steering_extension.select_next(context, reserve_internal_input)
+        steering = self._steering_extension.select_next_batch(context, reserve_internal_input)
         return steering, internal
 
     async def _announce_input(
         self,
         context: AgentRunContext,
         outcome: str,
-        active_input: AgentMessage | UserMessage,
+        active_input: AgentMessage | tuple[UserMessage, ...],
         **fields: Any,
     ) -> None:
         """Report that the steering or internal message being worked on ``"completed"`` or was ``"interrupted"``."""
         steering_event, internal_event = _INPUT_EVENTS[outcome]
-        internal = isinstance(active_input, AgentMessage)
-        await context._emit_event(
-            internal_event if internal else steering_event,
-            internal_message=active_input if internal else None,
-            steering_message=active_input if isinstance(active_input, UserMessage) else None,
-            **fields,
-        )
+        if isinstance(active_input, AgentMessage):
+            await context._emit_event(internal_event, internal_message=active_input, **fields)
+        else:
+            for message in active_input:
+                await context._emit_event(steering_event, steering_message=message, **fields)
 
     @mixin_api
     async def _start_steering(
         self,
         context: AgentRunContext,
-        message: UserMessage,
+        messages: tuple[UserMessage, ...],
         pending_calls: Sequence[ToolCall] = (),
-        active_input: AgentMessage | UserMessage | None = None,
+        active_input: AgentMessage | tuple[UserMessage, ...] | None = None,
     ) -> None:
         """Finish pending tool protocol entries before appending urgent user input.
 
@@ -196,5 +194,6 @@ class TurnLoopMixin(AgentContract):
             )
             await context.append_message(result, MessageTiming.instant())
             await context._emit_event(AgentEventType.TOOL_SKIPPED, tool_calls=[call], message=result)
-        await context.append_message(message, MessageTiming.instant())
-        await context._emit_event(AgentEventType.STEERING_STARTED, steering_message=message)
+        for item in messages:
+            await context.append_message(item, MessageTiming.instant())
+            await context._emit_event(AgentEventType.STEERING_STARTED, steering_message=item)

@@ -99,7 +99,10 @@ async def test_snapshot_filters_late_registrations_dispatch_and_nested_calls_wit
             # Simulate independent provider schema middleware, even later than JIT.
             if bans.exists():
                 bans.unlink()  # A mid-turn edit must not affect any of the tool calls below.
-                request = replace(request, tools=(*request.tools, MCP_TOOL.definition), tool_choice=MCP_TOOL.name)
+                collision = replace(MCP_TOOL, name="hosted")
+                request = replace(
+                    request, tools=(*request.tools, MCP_TOOL.definition, collision.definition), tool_choice="hosted"
+                )
             async for event in call_next(request):
                 yield event
 
@@ -124,7 +127,7 @@ async def test_snapshot_filters_late_registrations_dispatch_and_nested_calls_wit
         await run(agent)
         first, second = model.requests[-2:]
         for request in (first, second):
-            assert {"blocked", MCP_TOOL.name, "repo_load"}.isdisjoint(offered(request))
+            assert {"blocked", MCP_TOOL.name, "repo_load", "hosted"}.isdisjoint(offered(request))
             assert request.tool_choice is None
             assert [tool.type for tool in request.server_tools] == ["hosted"]
             assert history in request.messages

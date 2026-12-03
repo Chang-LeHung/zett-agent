@@ -86,7 +86,10 @@ class ExtensionHooksMixin(AgentContract):
                     context.tools.pop(name, None)
                 tools = tuple(tool for tool in current.tools if tool.name not in banned)
                 choice = current.tool_choice
-                if choice in banned and not any(tool.type == choice for tool in current.server_tools):
+                if choice in banned:
+                    # A plain named choice is ambiguous across providers when a
+                    # hosted tool has the same name. Keep hosted definitions,
+                    # but do not force a choice that could select a banned function.
                     choice = None
                 if len(tools) != len(current.tools) or choice != current.tool_choice:
                     current = replace(current, tools=tools, tool_choice=choice)

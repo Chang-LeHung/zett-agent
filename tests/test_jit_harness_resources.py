@@ -53,7 +53,8 @@ CORE_CODES = (
 
 def test_jit_instructions_are_loaded_from_the_markdown_package_resources():
     root = files("zett_agent.jit_harness")
-    assert _INSTRUCTIONS == root.joinpath("instructions.md").read_text(encoding="utf-8")
+    assert "<!-- requires:" in root.joinpath("instructions.md").read_text(encoding="utf-8")
+    assert "<!--" not in _INSTRUCTIONS
     assert _INSTRUCTIONS.startswith("# JIT tools and reusable notes\n")
     assert "fewest total tokens and shortest end-to-end" in _INSTRUCTIONS
     assert "trusted, not sandboxed" in _INSTRUCTIONS
@@ -109,7 +110,8 @@ def test_jit_instructions_load_from_zipped_package_without_a_source_checkout(tmp
         "assert extension.__file__.startswith(sys.argv[1])\n"
         "root = files('zett_agent.jit_harness')\n"
         "core = root.joinpath('instructions.md').read_text(encoding='utf-8')\n"
-        "assert extension._INSTRUCTIONS == core\n"
+        "assert extension._INSTRUCTION_TEMPLATE == core\n"
+        "assert '<!--' not in extension._INSTRUCTIONS\n"
         "assert core.startswith('# JIT tools and reusable notes\\n')\n"
         "print('Packaged instructions loaded')\n"
     )

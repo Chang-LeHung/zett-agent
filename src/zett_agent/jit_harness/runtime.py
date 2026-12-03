@@ -351,6 +351,8 @@ class JITHarness(HarnessCalls):
                 raise RuntimeError("Cannot call tools while loading Python source")
             if context is not self._context:
                 raise RuntimeError("This tool's request has already closed")
+            if context is not None and name in context._banned_tool_names:
+                raise ValueError(f"Tool {name!r} is disabled by BAN_TOOLS")
             origin = self._resolve_origin(name)
             if origin is ToolOrigin.BASE and not self.manage_base_tools:
                 target = self._raw_tool(name, context)
@@ -407,7 +409,7 @@ class JITHarness(HarnessCalls):
     def _publish(self, name: str) -> None:
         context = self._context
         if context is not None:
-            if self._is_unloaded(name):
+            if name in context._banned_tool_names or self._is_unloaded(name):
                 context.tools.pop(name, None)
             else:
                 registered = self._dynamic.get(name) or self._bases.get(name)
@@ -499,6 +501,9 @@ class JITHarness(HarnessCalls):
                 raise RuntimeError("This tool's request has already closed")
             replacements: dict[str, AgentTool] = {}
             for name, registered in tuple(context.tools.items()):
+                if name in context._banned_tool_names:
+                    context.tools.pop(name, None)
+                    continue
                 if name != registered.name:
                     raise ValueError("Tool registry key must match the registered tool name")
                 if id(registered.handler) in self._wrapper_handlers:

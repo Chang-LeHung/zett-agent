@@ -23,6 +23,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from stat import S_ISREG
 
 try:  # pragma: no cover - the standard library has it from Python 3.11
     import tomllib as _toml
@@ -137,8 +138,14 @@ def read_banned_tools(directory: Path) -> tuple[str, ...]:
     model uses on any other file edits it.
     """
     path = directory / BAN_TOOLS_FILE
-    if not path.is_file():
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
         return ()
+    except OSError as error:
+        raise ValueError(f"{BAN_TOOLS_FILE} cannot be read: {error}") from error
+    if not S_ISREG(mode):
+        raise ValueError(f"{BAN_TOOLS_FILE} must be a regular file")
     banned: list[str] = []
     for line in _read_text(path, BAN_TOOLS_FILE).splitlines():
         name = line.strip()

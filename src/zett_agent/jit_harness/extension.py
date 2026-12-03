@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path
@@ -20,6 +23,7 @@ from ..model import ModelEvent, ModelRequest
 from ..tools.base import AgentTool, ToolExecutionMode, ToolResult, render_tool_guidance, tool
 from .enums import ToolOrigin
 from .host import JITToolHost
+from .manifest import BAN_TOOLS_FILE, read_banned_tools
 from .profiling import MAX_RETAINED_CALLS, ToolProfiler
 from .repo import session_directory_name
 from .results import RepoResult, ResourceInfo, ToolStatsReport
@@ -32,7 +36,14 @@ _GUIDANCE_KEY = "jit_harness:guidance"
 #: Origins announced as CUSTOM events. Base tools are skipped because the runtime
 #: already publishes TOOL_STARTED/TOOL_COMPLETED when the model requests them.
 _OBSERVED_ORIGINS = (ToolOrigin.MANAGEMENT, ToolOrigin.PYTHON)
-_INSTRUCTIONS = files("zett_agent.jit_harness").joinpath("instructions.md").read_text(encoding="utf-8")
+logger = logging.getLogger(__name__)
+_INSTRUCTION_TEMPLATE = files("zett_agent.jit_harness").joinpath("instructions.md").read_text(encoding="utf-8")
+_TOOL_SECTION = re.compile(r"^<!-- requires: ([\w ]+) -->\n(.*?)^<!-- end -->\n\n?", re.MULTILINE | re.DOTALL)
+_INSTRUCTIONS = _TOOL_SECTION.sub(lambda section: section[2] + "\n", _INSTRUCTION_TEMPLATE)
+# Preserve the existing instructions/notes_catalog subclass signatures. This is
+# scoped to synchronous rendering, never held across an await or a model call.
+_OFFERED_MANAGEMENT: ContextVar[set[str] | None] = ContextVar("jit_offered_management", default=None)
+_LOAD_NOTES_HINT = "; call `repo_load` for the complete, untruncated list"
 
 
 def _system_section_end(messages: Sequence[AnyMessage]) -> int:
@@ -103,7 +114,9 @@ def render_note_catalog(resources: Sequence[ResourceInfo], *, limit: int = MAX_N
         return "\n".join(header + selected)
     while selected:
         omitted = len(entries) - len(selected)
-        summary = f"- {omitted} more note(s); call `repo_load` for the complete, untruncated list."
+        offered = _OFFERED_MANAGEMENT.get()
+        hint = _LOAD_NOTES_HINT if offered is None or "repo_load" in offered else ""
+        summary = f"- {omitted} more note(s){hint}."
         if used + len(summary) <= limit:
             return "\n".join(header + selected + [summary])
         used -= len(selected.pop()) + 1
@@ -185,6 +198,9 @@ class JITHarnessExtension(AgentExtension):
             when a session first makes a repository, not before.
         manage_base_tools: Enable base-tool unload/load and profiling. False
             protects application base tools and leaves their handlers unchanged.
+        enforce_ban_tools: Also apply the active repository's ``BAN_TOOLS`` to all
+            local function tools for the current turn, including application and
+            management tools. False (default) keeps the declaration load-only.
         max_call_depth: Maximum nested calls, including recursive composition.
         error_capacity: Maximum distinct recent errors retained per session.
         error_message_chars: Maximum characters retained per error message.
@@ -265,6 +281,7 @@ class JITHarnessExtension(AgentExtension):
         root: str | Path,
         *,
         manage_base_tools: bool = True,
+        enforce_ban_tools: bool = False,
         max_call_depth: int = 32,
         error_capacity: int = 100,
         error_message_chars: int = 4000,
@@ -276,10 +293,14 @@ class JITHarnessExtension(AgentExtension):
             raise ValueError("max_call_depth must be positive")
         if not isinstance(manage_base_tools, bool):
             raise ValueError("manage_base_tools must be a boolean")
+        if not isinstance(enforce_ban_tools, bool):
+            raise ValueError("enforce_ban_tools must be a boolean")
         if isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions < 1:
             raise ValueError("max_sessions must be a positive integer")
         self._root = Path(root).expanduser().absolute()
         self._manage_base_tools = manage_base_tools
+        self._enforce_ban_tools = enforce_ban_tools
+        self._last_bans: dict[str, tuple[Path, frozenset[str]]] = {}
         self._max_call_depth = max_call_depth
         # One host per session: a subprocess host owns a process that one session's
         # repository runs in.
@@ -324,6 +345,7 @@ class JITHarnessExtension(AgentExtension):
             harness.close()
             del self._sessions[session_id]
             self._last_used.pop(session_id, None)
+            self._last_bans.pop(session_id, None)
 
     def _release_stalest(self, incoming: str) -> None:
         """Make room for one more session by closing the least recently used idle one.
@@ -343,6 +365,7 @@ class JITHarnessExtension(AgentExtension):
             _, stale = min(candidates)
             harness = self._sessions.pop(stale)
             self._last_used.pop(stale, None)
+            self._last_bans.pop(stale, None)
             harness.close()
 
     async def on_tool(self, context: AgentRunContext) -> None:
@@ -368,8 +391,49 @@ class JITHarnessExtension(AgentExtension):
             harness.attach(context, tools)
 
     async def on_state(self, context: AgentRunContext) -> None:
-        """Adopt tools registered by later setup hooks before context loading."""
-        self.get_harness(context.session_id).sync_tools(context)
+        """Snapshot runtime bans and adopt tools registered by later setup hooks."""
+        session = context.session_id
+        harness = self.get_harness(session)
+        error: Exception | None = None
+        if self._enforce_ban_tools:
+            with self._lock:
+                directory = harness.repo_path
+                if directory is None:
+                    self._last_bans.pop(session, None)
+                else:
+                    previous = self._last_bans.get(session)
+                    if previous is not None and previous[0] != directory:
+                        self._last_bans.pop(session, None)
+                        previous = None
+                    try:
+                        banned = frozenset(read_banned_tools(directory))
+                    except (ValueError, OSError) as failure:
+                        error = failure
+                        banned = previous[1] if previous is not None else frozenset()
+                    else:
+                        self._last_bans[session] = (directory, banned)
+                    context._banned_tool_names = banned
+        harness.sync_tools(context)
+        if error is not None:
+            # A UI/reporting failure must not undo the fallback or fail the turn.
+            try:
+                await self.on_ban_tools_error(context, error)
+            except Exception:
+                logger.exception("Failed to report a BAN_TOOLS error for session %r", session)
+
+    async def on_ban_tools_error(self, context: AgentRunContext, error: Exception) -> None:
+        """Report an unreadable or malformed runtime ban list; override for host UI.
+
+        Called once for each failed turn snapshot, after selecting the last valid
+        list for this session and repository (or no bans). The default logs a warning.
+        """
+        path = self.get_harness(context.session_id).repo_path
+        logger.warning(
+            "Could not read %s for session %r: %s",
+            path / BAN_TOOLS_FILE if path else BAN_TOOLS_FILE,
+            context.session_id,
+            error,
+        )
 
     async def on_tool_call(self, context: AgentRunContext, call: ToolCall, call_next: ToolCallNext) -> ToolResult:
         """Adopt late before-tool registrations before handler middleware runs."""
@@ -436,7 +500,12 @@ class JITHarnessExtension(AgentExtension):
         tool set or workflow differs, and keep concrete tool names consistent
         with :meth:`management_tools`.
         """
-        return _INSTRUCTIONS
+        offered = _OFFERED_MANAGEMENT.get()
+        if offered is None:
+            return _INSTRUCTIONS
+        return _TOOL_SECTION.sub(
+            lambda section: section[2] + "\n" if offered.issuperset(section[1].split()) else "", _INSTRUCTION_TEMPLATE
+        )
 
     def notes_catalog(self, harness: JITHarness) -> str:
         """Return the repository's note catalog for the guidance block.
@@ -578,6 +647,9 @@ class JITHarnessExtension(AgentExtension):
             """
             return harness.profile_tools(names)
 
+        if self._enforce_ban_tools:
+            # Description placement can copy this rule before we render the block.
+            repo_unload = replace(repo_unload, guidelines=("Unload when the tools are no longer needed.",))
         return (repo_create, repo_load, repo_unload, profile_tools)
 
     async def on_model_request(
@@ -593,18 +665,24 @@ class JITHarnessExtension(AgentExtension):
         definitions = tuple(
             definition
             for definition in request.tools
-            if definition.name in context.tools or harness.origin(definition.name) is ToolOrigin.UNKNOWN
+            if definition.name not in context._banned_tool_names
+            and (definition.name in context.tools or harness.origin(definition.name) is ToolOrigin.UNKNOWN)
         )
         if definitions != request.tools:
             request = replace(request, tools=definitions)
-        # A later policy extension may have filtered tools. Respect the actual
-        # request rather than revealing every locally registered capability.
+        # Respect the request's actual subset. If a ban removed the guidance
+        # trigger, keep the block as long as another management action remains.
         offered = {definition.name for definition in request.tools}
-        if not self.wants_guidance(harness, offered):
+        show_harness = self.wants_guidance(harness, offered) or (
+            self.guidance_tool in context._banned_tool_names and bool(offered & harness.management_names)
+        )
+        guidance_extension = self._guidance_extension(context)
+        refresh_guidance = bool(context._banned_tool_names)
+        if not show_harness and not refresh_guidance:
             filtered = request
         else:
             guidance = ""
-            if self.wants_tool_guidance(context):
+            if self.wants_tool_guidance(context) and (show_harness or guidance_extension is not None):
                 offered_tools = [tool for name, tool in context.tools.items() if name in offered]
                 guidance = render_tool_guidance(offered_tools, **self._guidance_options(context))
             messages = tuple(
@@ -615,16 +693,24 @@ class JITHarnessExtension(AgentExtension):
                 # markers sit on messages that carry guidance and nothing else.
                 or not (message.attributes.get(_GUIDANCE_KEY) or message.attributes.get("tool_guidelines"))
             )
-            instructions = SystemMessage(
-                content=self._guidance(harness, guidance),
-                persist=False,
-                attributes={_GUIDANCE_KEY: True},
-            )
-            # Close the leading system run before the dialogue. The application's
-            # own instructions stay first, and the block stays out of the
-            # persisted history.
-            index = _system_section_end(messages)
-            filtered = replace(request, messages=(*messages[:index], instructions, *messages[index:]))
+            if show_harness and self._enforce_ban_tools:
+                token = _OFFERED_MANAGEMENT.set(offered & harness.management_names)
+                try:
+                    guidance = self._guidance(harness, guidance)
+                finally:
+                    _OFFERED_MANAGEMENT.reset(token)
+            elif show_harness:
+                guidance = self._guidance(harness, guidance)
+            if guidance:
+                instructions = SystemMessage(
+                    content=guidance,
+                    persist=False,
+                    attributes={_GUIDANCE_KEY if show_harness else "tool_guidelines": True},
+                )
+                # Keep the application's leading system instructions first.
+                index = _system_section_end(messages)
+                messages = (*messages[:index], instructions, *messages[index:])
+            filtered = replace(request, messages=messages)
         async with aclosing_stream(call_next(filtered)) as events:
             async for event in events:
                 yield event
@@ -640,7 +726,11 @@ class JITHarnessExtension(AgentExtension):
         """
         parts = [self.instructions(harness)]
         if (path := harness.repo_path) is not None:
-            parts.append(f"Your repository is `{harness.repo}` at `{path}`. `repo_load` lists its tools and notes.")
+            location = f"Your repository is `{harness.repo}` at `{path}`."
+            offered = _OFFERED_MANAGEMENT.get()
+            if offered is None or "repo_load" in offered:
+                location += " `repo_load` lists its tools and notes."
+            parts.append(location)
         if notes := self.notes_catalog(harness):
             parts.append(notes)
         if guidance:

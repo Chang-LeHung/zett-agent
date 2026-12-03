@@ -151,6 +151,25 @@ Blank lines are ignored. A banned name that the repository defines, or that
 writes with its file tools, and the check runs on every ``repo_load``, including
 the loads that skip the import because no Python file changed.
 
+By default this only affects repository loading. An application can also pass
+``enforce_ban_tools=True`` to ``JITHarnessExtension``. At ``on_state`` it reads
+its session's active repository ban list once for the turn. Matching local tools
+(including application tools, MCP tools, repository tools and management tools)
+are neither offered to the model nor callable, including through nested calls
+or late registrations. Provider-hosted tools and past conversation messages are
+unchanged. A repository created during a turn and edits to the list affect runtime
+availability on the next turn; the independent ``repo_load`` checks still read
+the current files.
+
+A missing file means no bans. If the list is unreadable or malformed, the turn
+uses the last valid list kept in memory for that session and repository, or no
+bans if none is available. Forgetting or evicting the session drops this fallback.
+The extension calls the protected async ``on_ban_tools_error(context, error)``
+once per failed snapshot; it logs a warning by default. Override it to report the
+error in the host UI. With enforcement enabled, the built-in repository guidance
+uses the management names in the request; custom instructions and metadata should
+likewise avoid unconditionally recommending a particular management tool.
+
 What this is, and is not: the files are read before the import, but the names a
 repository defines are only known afterwards, so the loader judges the
 declarations it read against what the import produced. A refused load keeps the

@@ -25,6 +25,9 @@ async def invoke_tool(
     """
 
     async def invoke_handler() -> ToolResult:
+        if call.name in context._banned_tool_names:
+            context.tools.pop(call.name, None)
+            raise ValueError(f"Tool {call.name!r} is disabled by BAN_TOOLS")
         # Hooks/middleware can replace a registration before dispatch. Prefer
         # its current wrapper. If removed, keep the original invocation boundary:
         # harness wrappers report unloaded/policy-removed tools explicitly.

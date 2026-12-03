@@ -248,6 +248,9 @@ class AgentRunContext:
     # Provider-hosted tools registered for this request, keyed by wire type.
     # They are sent to the model but never dispatched by the local tool loop.
     server_tools: dict[str, ServerToolDefinition] = field(default_factory=dict)
+    # Request-local denial policy. The provider and local executor enforce it even
+    # if a later hook adds a definition or puts a callable back in the registry.
+    _banned_tool_names: frozenset[str] = field(default_factory=frozenset, init=False, repr=False)
     # Hosted calls a paused step left open, carried until the continuation resolves them.
     # Invariant: each call here has a server_tool_use block in a stored assistant message and
     # no matching result; it is either carried to the next request or closed before one is built.
@@ -323,7 +326,9 @@ class AgentRunContext:
         await self.event_queue.put(event)
 
     def register_tool(self, tool: AgentTool) -> None:
-        """Register one request-scoped tool while rejecting ambiguous names."""
+        """Register a request-scoped tool unless denied; reject ambiguous names."""
+        if tool.name in self._banned_tool_names:
+            return
         if tool.name in self.tools:
             raise ValueError(f"Tool {tool.name!r} is already registered")
         # Tool metadata is mutable; a copied registry alone would still share

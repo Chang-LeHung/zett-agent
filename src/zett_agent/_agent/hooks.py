@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from ..model import AgentModel, ModelEvent, ModelRequest
@@ -75,7 +76,23 @@ class ExtensionHooksMixin(AgentContract):
         model: AgentModel,
     ) -> AsyncIterator[ModelEvent]:
         """Build one request middleware chain with registration order outside-in."""
-        call_next: ModelRequestNext = model.stream
+
+        def send(current: ModelRequest) -> AsyncIterator[ModelEvent]:
+            # Middleware can supply schemas independently of the live registry.
+            # Apply request-local denials at the actual provider boundary too.
+            banned = context._banned_tool_names
+            if banned:
+                for name in banned:
+                    context.tools.pop(name, None)
+                tools = tuple(tool for tool in current.tools if tool.name not in banned)
+                choice = current.tool_choice
+                if choice in banned and not any(tool.type == choice for tool in current.server_tools):
+                    choice = None
+                if len(tools) != len(current.tools) or choice != current.tool_choice:
+                    current = replace(current, tools=tools, tool_choice=choice)
+            return model.stream(current)
+
+        call_next: ModelRequestNext = send
         for extension in reversed(self.extensions):
             inner = call_next
 

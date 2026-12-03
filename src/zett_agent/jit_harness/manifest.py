@@ -131,13 +131,15 @@ def read_manifest(directory: Path) -> Manifest:
     )
 
 
-def read_banned_tools(directory: Path) -> tuple[str, ...]:
+def read_banned_tools(directory: Path, *, strict: bool = False) -> tuple[str, ...]:
     """Read `BAN_TOOLS`: one tool name per line, blank lines ignored.
 
-    A missing file bans nothing. The file is ordinary text, so the same write the
-    model uses on any other file edits it.
+    A missing entry bans nothing. Use ``strict=True`` for runtime policy, where
+    a dangling symlink or a non-regular file is an error, not an empty list.
     """
     path = directory / BAN_TOOLS_FILE
+    if not strict and not path.is_file():
+        return ()
     try:
         mode = path.stat().st_mode
     except FileNotFoundError as error:

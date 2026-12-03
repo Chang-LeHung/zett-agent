@@ -406,7 +406,7 @@ class JITHarnessExtension(AgentExtension):
                         self._last_bans.pop(session, None)
                         previous = None
                     try:
-                        banned = frozenset(read_banned_tools(directory))
+                        banned = frozenset(read_banned_tools(directory, strict=True))
                     except (ValueError, OSError) as failure:
                         error = failure
                         banned = previous[1] if previous is not None else frozenset()

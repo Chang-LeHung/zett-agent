@@ -76,6 +76,7 @@ def responses_input(
 ) -> list[JsonObject]:
     """Render complete local history as stateless Responses API input items."""
     items: list[JsonObject] = []
+    replayed_calls: dict[str, bool] = {}
     for message in expand_tool_images(messages):
         match message:
             case SystemMessage() | AgentMessage():
@@ -85,7 +86,13 @@ def responses_input(
                 items.append({"role": "user", "content": _responses_user_content(message)})
             case AssistantMessage():
                 if message.provider == provider and message.model == model and message.replay_blocks:
-                    items.extend(cast(JsonObject, dict(block)) for block in message.replay_blocks)
+                    for block in message.replay_blocks:
+                        item = cast(JsonObject, dict(block))
+                        items.append(item)
+                        if item.get("type") == "function_call" or _is_client_tool_search(item):
+                            call_id = item.get("call_id") or item.get("id")
+                            if isinstance(call_id, str):
+                                replayed_calls[call_id] = _is_client_tool_search(item)
                     continue
                 if message.content:
                     items.append({"role": "assistant", "content": message.content})
@@ -99,7 +106,7 @@ def responses_input(
                     for call in message.tool_calls
                 )
             case ToolMessage():
-                if local_search_tool is not None and message.name == local_search_tool:
+                if replayed_calls.get(message.tool_call_id, message.name == local_search_tool):
                     items.append(_tool_search_output(message))
                     continue
                 items.append({"type": "function_call_output", "call_id": message.tool_call_id, "output": message.text})

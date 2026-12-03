@@ -183,6 +183,28 @@ async def test_fallback_is_scoped_and_eviction_or_forget_discards_it(tmp_path, c
     assert "Could not read" in caplog.text and "Failed to report a BAN_TOOLS error" in caplog.text
 
 
+async def test_dangling_ban_file_retains_the_last_valid_snapshot(tmp_path):
+    bans = seed_repo(tmp_path, "s", {}) / "BAN_TOOLS"
+    bans.write_text("blocked\n", encoding="utf-8")
+    model = Script()
+    jit = JITHarnessExtension(tmp_path, enforce_ban_tools=True)
+    agent = await Agent.create(model, tools=[blocked], extensions=[jit])
+    await run(agent)
+    assert "blocked" not in offered(model.requests[-1])
+
+    bans.unlink()
+    try:
+        bans.symlink_to(tmp_path / "missing")
+    except OSError as error:
+        pytest.skip(f"Cannot create symlink: {error}")
+    await run(agent)
+    assert "blocked" not in offered(model.requests[-1])
+
+    bans.unlink()
+    await run(agent)
+    assert "blocked" in offered(model.requests[-1])
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_failed_or_cancelled_turn_releases_binding_and_resnapshots(tmp_path, cancel):
     bans = seed_repo(tmp_path, "s", {}) / "BAN_TOOLS"

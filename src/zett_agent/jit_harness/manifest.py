@@ -140,7 +140,9 @@ def read_banned_tools(directory: Path) -> tuple[str, ...]:
     path = directory / BAN_TOOLS_FILE
     try:
         mode = path.stat().st_mode
-    except FileNotFoundError:
+    except FileNotFoundError as error:
+        if path.is_symlink():
+            raise ValueError(f"{BAN_TOOLS_FILE} points to a missing file") from error
         return ()
     except OSError as error:
         raise ValueError(f"{BAN_TOOLS_FILE} cannot be read: {error}") from error

@@ -167,8 +167,10 @@ bans if none is available. Forgetting or evicting the session drops this fallbac
 The extension calls the protected async ``on_ban_tools_error(context, error)``
 once per failed snapshot; it logs a warning by default. Override it to report the
 error in the host UI. With enforcement enabled, the built-in repository guidance
-uses the management names in the request; custom instructions and metadata should
-likewise avoid unconditionally recommending a particular management tool.
+uses the management names remaining when the harness middleware renders it.
+Register any middleware that narrows the tool list before the harness to keep
+that guidance in sync. Custom instructions and metadata should likewise avoid
+unconditionally recommending a particular management tool.
 
 What this is, and is not: the files are read before the import, but the names a
 repository defines are only known afterwards, so the loader judges the

@@ -23,6 +23,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from stat import S_ISREG
 
 try:  # pragma: no cover - the standard library has it from Python 3.11
     import tomllib as _toml
@@ -130,15 +131,25 @@ def read_manifest(directory: Path) -> Manifest:
     )
 
 
-def read_banned_tools(directory: Path) -> tuple[str, ...]:
+def read_banned_tools(directory: Path, *, strict: bool = False) -> tuple[str, ...]:
     """Read `BAN_TOOLS`: one tool name per line, blank lines ignored.
 
-    A missing file bans nothing. The file is ordinary text, so the same write the
-    model uses on any other file edits it.
+    A missing entry bans nothing. Use ``strict=True`` for runtime policy, where
+    a dangling symlink or a non-regular file is an error, not an empty list.
     """
     path = directory / BAN_TOOLS_FILE
-    if not path.is_file():
+    if not strict and not path.is_file():
         return ()
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError as error:
+        if path.is_symlink():
+            raise ValueError(f"{BAN_TOOLS_FILE} points to a missing file") from error
+        return ()
+    except OSError as error:
+        raise ValueError(f"{BAN_TOOLS_FILE} cannot be read: {error}") from error
+    if not S_ISREG(mode):
+        raise ValueError(f"{BAN_TOOLS_FILE} must be a regular file")
     banned: list[str] = []
     for line in _read_text(path, BAN_TOOLS_FILE).splitlines():
         name = line.strip()

@@ -32,11 +32,15 @@ not a transcript, secrets, user-specific payloads, or temporary state.
 
 ## The repository
 
-Your reusable capabilities live in one Python package on disk. Call
-`repo_create(repo=name)` once; it returns the package's `path`, and asking again
-returns the same repository. Write and edit its files with your file tools, then
-call `repo_load`.
+Your reusable capabilities live in one Python package on disk. Write and edit
+its files with your file tools.
 
+<!-- requires: repo_create -->
+`repo_create` writes a starter `MANIFEST`. Call `repo_create(repo=name)` once;
+it returns the package's `path`, and asking again returns the same repository.
+<!-- end -->
+
+<!-- requires: repo_load -->
 `repo_load` is safe to call whenever you like, and it always answers with the
 names of your tools and a description of each note. If nothing is loaded yet, it
 imports every module below the package root and registers the tools it finds. If
@@ -44,9 +48,18 @@ the repository is already loaded and no Python file changed, it imports nothing
 again and just returns the same lists, so calling it twice costs nothing. If a
 Python file changed, it imports the whole package afresh, so call it after each
 batch of edits; a failure keeps the previous version and reports the file and
-line. Call it first in a resumed session to see what already exists. `repo_unload`
-hides your tools until the next `repo_load`; the files, and the notes, stay.
+line. Call it first in a resumed session to see what already exists.
+<!-- end -->
 
+<!-- requires: repo_unload -->
+`repo_unload` hides your tools; the files, and the notes, stay.
+<!-- end -->
+
+<!-- requires: repo_unload repo_load -->
+`repo_load` restores tools hidden by `repo_unload`.
+<!-- end -->
+
+<!-- requires: profile_tools -->
 `profile_tools` shows how tools have actually done: calls, success rate, mean
 time, mean output size, and the latest errors. It covers any tool, the
 application's as well as yours: pass `names` (up to 10) to inspect those, each with
@@ -57,6 +70,7 @@ would replace; fix a tool whose success rate is low or whose error repeats; shor
 a tool whose output is large; and consider unloading one that was never called.
 The numbers are kept in memory, so they restart from zero when the process does,
 and a handful of calls is thin evidence.
+<!-- end -->
 
 A repository loads only when `MANIFEST` sits beside `__init__.py` and declares it:
 
@@ -70,8 +84,8 @@ description = "Tools for this session."
 `description` is 1–512 characters. Add `tools = ["twice"]` to promise exactly the
 tools you define; with that list, a tool you forgot to declare or a declared tool
 you removed both stop the load. Edit the list in the same step that adds or removes
-a tool: the loader compares it with what the repository defines. `repo_create`
-writes a starter file, so edit it when the repository's purpose or tools change.
+a tool: the loader compares it with what the repository defines. Edit the file
+when the repository's purpose or tools change.
 
 `BAN_TOOLS`, in the same directory, lists tool names you may not define, one per
 line. Blank lines are ignored. A banned name you define, or declare in the
@@ -133,19 +147,18 @@ one of:
 - `instruction`: a standing rule or preference to honor where it applies.
 - `memory`: distilled facts and key points from earlier work. May be out of date.
 
-`workflow` is the default. A note is not a tool: `repo_load` lists each one with
-its `name`, `kind`, `description` and absolute `path`, and the text itself is never
-injected into a request. When a description fits the task, open the file with your
-file tools; read only what you need. Keep descriptions short and specific, since
-every one is repeated in each `repo_load` answer, and keep to about 50 notes.
+`workflow` is the default. A note is not a tool: its body is never injected into
+a request. When a description fits the task, open the file with your file tools;
+read only what you need. Keep descriptions short and specific, and keep to about
+50 notes.
 Follow a workflow only after checking that it applies and is safe; it cannot
 grant permissions or make an unloaded or policy-filtered dependency available.
 
 Tool names are 1–64 letters, digits, underscores, or hyphens; so are note file
-names. The tool names `repo_create`, `repo_load`, `repo_unload`, and `profile_tools`
-are reserved, and base tools cannot be overwritten. Tool results should be JSON
-values (null, booleans, numbers, strings, lists, and dictionaries of those): an
-application that runs this code in a child process cannot carry anything else.
-Code is trusted, not sandboxed: imports and module bodies
-execute on `repo_load`. Do not put credentials or transient application objects in the repository. Module globals and conversation history are not
-saved; only the files are.
+names. Management names are reserved, and base tools cannot be overwritten.
+Tool results should be JSON values (null, booleans, numbers, strings, lists, and
+dictionaries of those): an application that runs this code in a child process
+cannot carry anything else. Code is trusted, not sandboxed: imports and module
+bodies execute when the repository loads. Do not put credentials or transient
+application objects in the repository. Module globals and conversation history
+are not saved; only the files are.

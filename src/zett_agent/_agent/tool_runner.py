@@ -132,6 +132,9 @@ class ToolRunnerMixin(AgentContract):
             try:
                 if call.error is not None:
                     raise ValueError(call.error)
+                if call.name in context._banned_tool_names:
+                    context.tools.pop(call.name, None)
+                    raise ValueError(f"Tool {call.name!r} is disabled by BAN_TOOLS")
                 registered = context.tools.get(call.name)
                 if registered is None:
                     raise ValueError(f"Unknown tool: {call.name}")

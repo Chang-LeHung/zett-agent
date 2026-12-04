@@ -26,6 +26,7 @@ from zett_agent.extensions.tool_search import (
 from zett_agent.messages import (
     AssistantMessage,
     SystemMessage,
+    ToolMessage,
 )
 from zett_agent.model import (
     ModelEvent,
@@ -471,6 +472,21 @@ async def test_agent_discovers_and_runs_a_catalog_tool() -> None:
         function,
         {"type": "function_call_output", "call_id": "call_1", "output": "shanghai:42"},
     ]
+
+
+def test_responses_replays_client_search_output_without_current_search_registration() -> None:
+    from zett_agent.providers.responses import responses_input
+
+    item = {"type": "tool_search_call", "execution": "client", "call_id": "search-1", "arguments": {}}
+    messages = (
+        AssistantMessage(content="", provider="openai", model="m", replay_blocks=(item,)),
+        ToolMessage(tool_call_id="search-1", name=TOOL_SEARCH_TOOL_NAME, content="[]", success=True),
+    )
+
+    result = responses_input(messages, provider="openai", model="m")
+
+    assert result[0] == item
+    assert result[1]["type"] == "tool_search_output"
 
 
 async def test_extension_never_repeats_a_discovered_definition() -> None:

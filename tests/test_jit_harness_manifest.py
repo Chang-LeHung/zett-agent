@@ -7,6 +7,7 @@ once, before the import, and judges what the import produced against that snapsh
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -102,6 +103,37 @@ def test_a_missing_manifest_says_what_to_write(make):
 
     with pytest.raises(ValueError, match="write name = 'repo'"):
         read_manifest(path)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_fifo_manifest_is_rejected_without_reading(make, monkeypatch, linked):
+    _, path = make()
+    manifest = path / "MANIFEST"
+    manifest.unlink()
+    fifo = path / "pipe" if linked else manifest
+    os.mkfifo(fifo)
+    if linked:
+        manifest.symlink_to(fifo)
+
+    def reject_fifo_read(path, *args, **kwargs):
+        pytest.fail("Reading a FIFO would block")
+
+    monkeypatch.setattr(Path, "read_text", reject_fifo_read)
+    problem = "MANIFEST must be a regular file"
+    with pytest.raises(ValueError, match=problem):
+        read_manifest(path)
+    assert inspect_repository(path).problems == (problem,)
+
+
+def test_a_manifest_symlink_to_a_regular_file_still_works(make):
+    _, path = make()
+    manifest = path / "MANIFEST"
+    target = path / "manifest.toml"
+    manifest.rename(target)
+    manifest.symlink_to(target)
+
+    assert read_manifest(path).name == "repo"
 
 
 def test_a_manifest_that_is_not_toml_says_so(make):

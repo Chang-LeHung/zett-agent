@@ -41,14 +41,9 @@ it returns the package's `path`, and asking again returns the same repository.
 <!-- end -->
 
 <!-- requires: repo_load -->
-`repo_load` is safe to call whenever you like, and it always answers with the
-names of your tools and a description of each note. If nothing is loaded yet, it
-imports every module below the package root and registers the tools it finds. If
-the repository is already loaded and no Python file changed, it imports nothing
-again and just returns the same lists, so calling it twice costs nothing. If a
-Python file changed, it imports the whole package afresh, so call it after each
-batch of edits; a failure keeps the previous version and reports the file and
-line. Call it first in a resumed session to see what already exists.
+Call `repo_load` after writing or editing repository files. It registers the
+repository's tools and refreshes its notes listing. If the repository is already
+loaded and no Python source changed, it does not import the package again.
 <!-- end -->
 
 <!-- requires: repo_unload -->

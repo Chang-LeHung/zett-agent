@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import sys
 import traceback
 from dataclasses import dataclass
@@ -200,6 +201,17 @@ def parse_resource(name: str, text: str) -> TextResource:
     return TextResource(name, kind, description, f"{RESOURCES_DIRECTORY}/{name}.md")
 
 
+def _module_stat(path: Path, label: str) -> os.stat_result | None:
+    """Follow source symlinks, but reject targets that cannot be read as files."""
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+    return info
+
+
 class RepoLoader(SourceFileLoader):
     """Internal: execute one repository module with ``harness`` in its globals."""
 
@@ -215,6 +227,8 @@ class RepoLoader(SourceFileLoader):
         would also write into a directory the model reads.
         """
         path = self.get_filename(fullname)
+        if _module_stat(Path(path), path) is None:
+            raise ValueError(f"{path} is missing")
         return self.source_to_code(self.get_data(path), path)
 
     def exec_module(self, module: ModuleType) -> None:
@@ -260,7 +274,7 @@ class RepoFinder(MetaPathFinder):
         relative = rest.split(".") if rest else []
         base = directory.joinpath(*relative)
         init = base / INIT_FILE
-        if init.is_file():
+        if _module_stat(init, str(init)) is not None:
             return spec_from_file_location(
                 fullname,
                 init,
@@ -268,7 +282,7 @@ class RepoFinder(MetaPathFinder):
                 submodule_search_locations=[str(base)],
             )
         module = base.parent / f"{base.name}.py"
-        if relative and module.is_file():
+        if relative and _module_stat(module, str(module)) is not None:
             return spec_from_file_location(fullname, module, loader=RepoLoader(fullname, str(module), harness))
         if relative and base.is_dir():
             # A directory without __init__.py is a namespace package.
@@ -321,7 +335,7 @@ def _scan_modules(directory: Path) -> tuple[list[str], str]:
     The digest covers the root ``__init__.py`` as well, and the content rather than the
     modification time: two quick edits of the same length must not look like no change.
     """
-    if not (directory / INIT_FILE).is_file():
+    if _module_stat(directory / INIT_FILE, INIT_FILE) is None:
         raise ValueError(f"The repository has no {INIT_FILE}; it must stay a Python package")
     names: list[str] = []
     digest = sha256()
@@ -333,7 +347,10 @@ def _scan_modules(directory: Path) -> tuple[list[str], str]:
                 continue
             path = Path(current) / file
             shown = path.relative_to(directory).as_posix()
-            if path.stat().st_size > MAX_FILE_BYTES:
+            info = _module_stat(path, shown)
+            if info is None:
+                raise ValueError(f"{shown} is missing")
+            if info.st_size > MAX_FILE_BYTES:
                 raise ValueError(f"{shown} exceeds {MAX_FILE_BYTES} bytes")
             digest.update(shown.encode() + b"\0" + path.read_bytes() + b"\0")
             parts = [*relative.parts, file.removesuffix(".py")]
@@ -351,15 +368,28 @@ def _scan_modules(directory: Path) -> tuple[list[str], str]:
 
 def _read_resources(directory: Path) -> dict[str, TextResource]:
     folder = directory / RESOURCES_DIRECTORY
-    if not folder.is_dir():
+    try:
+        if not stat.S_ISDIR(folder.lstat().st_mode):
+            return {}
+    except FileNotFoundError:
         return {}
+
+    candidates: dict[Path, int] = {}
+    for path in folder.glob("*.md"):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            candidates[path] = info.st_size
+            if len(candidates) > MAX_RESOURCES:
+                raise ValueError(f"A repository lists at most {MAX_RESOURCES} resources; merge related notes")
+
     resources: dict[str, TextResource] = {}
-    for path in sorted(folder.glob("*.md")):
-        if path.stat().st_size > MAX_FILE_BYTES:
+    for path in sorted(candidates):
+        if candidates[path] > MAX_FILE_BYTES:
             raise ValueError(f"{RESOURCES_DIRECTORY}/{path.name} exceeds {MAX_FILE_BYTES} bytes")
         resources[path.stem] = parse_resource(path.stem, path.read_text(encoding="utf-8"))
-    if len(resources) > MAX_RESOURCES:
-        raise ValueError(f"A repository lists at most {MAX_RESOURCES} resources; merge related notes")
     return resources
 
 

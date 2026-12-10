@@ -76,7 +76,7 @@ The model's four tools
    * - ``repo_create(repo)``
      - Create the session's repository, a package with an empty ``__init__.py`` and a starter ``MANIFEST``, and return its ``path``. Asking again returns the existing one.
    * - ``repo_load()``
-     - Load the package and list what it provides: the names of its tools, and each Markdown note with its kind, description and path. Refuses a repository that ``MANIFEST`` or ``BAN_TOOLS`` rules out. Call it after each edit, or first in a resumed session. Calling it again changes nothing unless a Python file changed; see :ref:`jit-load`.
+     - Load the package and list what it provides: the names of its tools, and each Markdown note with its kind, description and path. Refuses a repository that ``MANIFEST`` or ``BAN_TOOLS`` rules out. Call it after edits, to list notes, or to diagnose a load failure. A resumed session can use automatically loaded tools without calling it first. If Python source is unchanged, it refreshes the listing without re-importing; see :ref:`jit-load`.
    * - ``repo_unload()``
      - Hide every tool. The files, and the notes, stay on disk until the next ``repo_load``.
    * - ``profile_tools(names=None)``
@@ -394,7 +394,8 @@ unloaded dependency available. A note may share a name with a tool, because only
 one of them is a tool. Every description is repeated in each ``repo_load``
 answer, so a repository lists at most 50 notes; more fails the load, and so does
 an unknown ``kind`` (the error lists the valid ones) or a note with no front
-matter.
+matter. Only regular Markdown files in a real ``resources/`` directory count;
+symlinks and special files are ignored.
 
 Validate a proposed optimization against representative tasks and account for
 the cost of creating and testing it. Guidance encourages this behavior; it does
@@ -408,11 +409,13 @@ snapshot to write, and module globals, profiles, and recent errors are not
 saved. When a session's first request finds exactly one repository in its
 directory, the extension adopts it, loads it, and tells the model its name and
 path in the guidance, so a resumed session has its tools without asking. A
-repository that fails to load is still adopted, so ``repo_load`` can show the
-model the error. Several candidate directories are not guessed between.
+repository that fails to load is still adopted, and the extension logs the
+error. Several candidate directories are not guessed between.
 
 Release an idle session with ``jit.forget_session(session_id)``. It removes the
 repository's modules and import hook from the interpreter and keeps the files.
+Use :attr:`~zett_agent.jit_harness.runtime.JITHarness.busy` to check whether a
+request is bound or a repository load is still running after cancellation.
 
 ``harness.close()`` does the same for a standalone harness. Back up, move, or
 delete a repository like any directory; deleting the session directory forgets

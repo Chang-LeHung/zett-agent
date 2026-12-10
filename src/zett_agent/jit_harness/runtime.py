@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
@@ -28,7 +29,7 @@ from ..tools.invocation import invoke_tool
 from .enums import ToolCallStatus, ToolOrigin
 from .errors import ToolErrorReport
 from .host import HarnessCalls, HostedRepo, InProcessToolHost, JITToolHost
-from .manifest import MANIFEST_FILE, _tool_problems, is_tool_name
+from .manifest import MANIFEST_FILE, _tool_problems, is_repository_name, is_tool_name
 from .profiling import MAX_RETAINED_CALLS, ActiveToolCall, JITHarnessProfile, ToolProfiler, ToolProfileStats
 from .repo import (
     INIT_FILE,
@@ -42,6 +43,8 @@ from .repo import (
     validate_repo_name,
 )
 from .results import RepoResult, ResourceInfo, ToolCatalogEntry, ToolMutationResult, ToolStatsReport, ToolStatsRow
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -164,6 +167,8 @@ class JITHarness(HarnessCalls):
         # True only while a module body executes. It stops that trusted code from
         # mutating the registry or dispatching tools through the harness.
         self._compiling = False
+        # Async loads reserve the harness while blocking work runs without the registry lock.
+        self._loading: asyncio.Task[RepoResult | None] | None = None
         # The request currently bound by attach(). Every wrapper checks this
         # identity, so a stale wrapper cannot run against a later request.
         self._context: AgentRunContext | None = None
@@ -234,6 +239,8 @@ class JITHarness(HarnessCalls):
     def _check_mutation(self) -> None:
         if self._compiling:
             raise RuntimeError("Cannot change the harness while loading Python source")
+        if self._loading is not None:
+            raise RuntimeError("This harness is loading its repository")
         binding = _BINDING.get()
         if binding is not None and binding.harness is self and binding.context is not self._context:
             raise RuntimeError("This tool's request has already closed")
@@ -422,23 +429,44 @@ class JITHarness(HarnessCalls):
 
     @property
     def active(self) -> bool:
-        """Return whether this harness is currently bound to one request.
+        """Return whether a request is bound, including during automatic adoption.
 
-        The extension checks this before releasing a session, so it never drops
-        a harness whose request is still running.
+        An import can outlive a cancelled request. Use :attr:`busy` to check
+        whether the harness can be released.
         """
         with self._lock:
             return self._context is not None
+
+    @property
+    def busy(self) -> bool:
+        """Return whether a bound request or an unfinished load prevents release.
+
+        Cancelling a request does not interrupt its import. An in-process import
+        that never returns keeps the harness busy, but a request waiting for it
+        can still be cancelled.
+        """
+        with self._lock:
+            return self._context is not None or self._loading is not None
+
+    def _detached_load(self) -> asyncio.Task[RepoResult | None] | None:
+        """Reject a bound request; otherwise return any load it left running."""
+        with self._lock:
+            if self._context is not None:
+                raise RuntimeError("This harness already has an active request")
+            if self._loading is not None and self._loading.done():
+                # The task's done callback may not have run yet. Reap it here
+                # so an immediately completed shield cannot keep retrying.
+                self._finish_load(self._loading)
+            return self._loading
 
     def attach(self, context: AgentRunContext, management_tools: Sequence[AgentTool] = ()) -> None:
         """Bind this harness to one request and mount its callable tools.
 
         Rebuilds the base registry from the request's current tools, installs
         harness-owned wrappers, hides unloaded tools, and registers the
-        management tools the model may call. Called by
-        :class:`~zett_agent.jit_harness.extension.JITHarnessExtension` once per
-        request before the model runs; attaching twice without :meth:`detach`
-        raises instead of silently replacing the binding.
+        management tools the model may call. Automatic repository adoption is
+        synchronous here. If a request is already bound or a background load is
+        still finishing, this method raises ``RuntimeError`` instead of waiting.
 
         Args:
             context: Request-scoped tool registry and session identity to bind.
@@ -447,45 +475,89 @@ class JITHarness(HarnessCalls):
                 :meth:`origin` reports as ``MANAGEMENT`` until detach.
         """
         with self._lock:
-            if self._context is not None:
-                raise RuntimeError("This harness already has an active request")
-            bases = dict(self._provided)
-            for registered in context.tools.values():
-                validate_name(registered.name)
-                if registered.name in self._dynamic:
-                    raise ValueError(f"Base tool conflicts with dynamic tool: {registered.name}")
-                if registered.local_tool_search:
-                    raise ValueError("JIT harness does not manage client-side tool search")
-                bases[registered.name] = registered
+            self._bind(context, management_tools)
+            try:
+                self._adopt_existing()
+                self._mount(context)
+            except BaseException:
+                self.detach(context)
+                raise
 
-            tools = tuple(management_tools)
-            for tool in tools:
-                if not isinstance(tool, AgentTool):
-                    raise ValueError("Management tools must be AgentTool instances")
-            names = [tool.name for tool in tools]
-            if len(names) != len(set(names)):
-                raise ValueError("Duplicate management tool name")
-            for tool in tools:
-                if not is_tool_name(tool.name):
-                    raise ValueError(f"Invalid management tool name: {tool.name!r}")
-                if tool.local_tool_search or tool.deferred:
-                    raise ValueError("Management tools must be ordinary, non-deferred function tools")
-                if tool.name in bases or tool.name in self._base_names or tool.name in self._kinds:
-                    raise ValueError(f"Management tool conflicts with an existing tool: {tool.name}")
-            tools = tuple(replace(tool, execution_mode=ToolExecutionMode.SERIAL) for tool in tools)
+    def _begin_attach(
+        self, context: AgentRunContext, management_tools: Sequence[AgentTool]
+    ) -> asyncio.Task[RepoResult | None] | None:
+        with self._lock:
+            self._bind(context, management_tools)
+            try:
+                if self._adopted or self._repo is not None:
+                    self._mount(context)
+                    return None
+                self._adopted = True
+                return self._start_load(adopt=True)
+            except BaseException:
+                self.detach(context)
+                raise
 
-            self._context = context
-            self._bases = bases
-            self._base_names.update(bases)
-            # Publish the actual names before adopting a repository: its loader
-            # must reject a tool that would shadow a management name.
-            self._management = {tool.name: tool for tool in tools}
-            self._management_names = frozenset(self._management)
-            self._adopt_existing()
-            for name in self._base_names | self._kinds.keys():
-                self._publish(name)
-            for registered in self._management.values():
-                context.register_tool(self._wrapper(registered, context))
+    async def _finish_attach(self, context: AgentRunContext, task: asyncio.Task[RepoResult | None]) -> None:
+        try:
+            await asyncio.shield(task)
+            with self._lock:
+                # A host can detach explicitly while this task waits. Never
+                # mount tools into a request that no longer owns the binding.
+                if self._context is not context:
+                    raise RuntimeError("This tool's request has already closed")
+                self._bases = self._request_bases(context)
+                self._base_names.update(self._bases)
+                self._mount(context)
+        except BaseException:
+            self.detach(context)
+            raise
+
+    def _request_bases(self, context: AgentRunContext) -> dict[str, AgentTool]:
+        bases = dict(self._provided)
+        for registered in context.tools.values():
+            validate_name(registered.name)
+            if registered.name in self._dynamic:
+                raise ValueError(f"Base tool conflicts with dynamic tool: {registered.name}")
+            if registered.name in self._management_names:
+                raise ValueError(f"Management tool conflicts with an existing tool: {registered.name}")
+            if registered.local_tool_search:
+                raise ValueError("JIT harness does not manage client-side tool search")
+            bases[registered.name] = registered
+        return bases
+
+    def _bind(self, context: AgentRunContext, management_tools: Sequence[AgentTool]) -> None:
+        if self._detached_load() is not None:
+            raise RuntimeError("This harness is loading its repository")
+        bases = self._request_bases(context)
+        tools = tuple(management_tools)
+        for tool in tools:
+            if not isinstance(tool, AgentTool):
+                raise ValueError("Management tools must be AgentTool instances")
+        names = [tool.name for tool in tools]
+        if len(names) != len(set(names)):
+            raise ValueError("Duplicate management tool name")
+        for tool in tools:
+            if not is_tool_name(tool.name):
+                raise ValueError(f"Invalid management tool name: {tool.name!r}")
+            if tool.local_tool_search or tool.deferred:
+                raise ValueError("Management tools must be ordinary, non-deferred function tools")
+            if tool.name in bases or tool.name in self._base_names or tool.name in self._kinds:
+                raise ValueError(f"Management tool conflicts with an existing tool: {tool.name}")
+        tools = tuple(replace(tool, execution_mode=ToolExecutionMode.SERIAL) for tool in tools)
+
+        self._context = context
+        self._bases = bases
+        self._base_names.update(bases)
+        # The loader must reject a tool that would shadow a management name.
+        self._management = {tool.name: tool for tool in tools}
+        self._management_names = frozenset(self._management)
+
+    def _mount(self, context: AgentRunContext) -> None:
+        for name in self._base_names | self._kinds.keys():
+            self._publish(name)
+        for registered in self._management.values():
+            context.register_tool(self._wrapper(registered, context))
 
     def sync_tools(self, context: AgentRunContext) -> None:
         """Adopt new/replaced request base tools without restoring policy removals.
@@ -554,20 +626,32 @@ class JITHarness(HarnessCalls):
         if self._adopted:
             return
         self._adopted = True
-        if self._repo is not None or not self._directory.is_dir():
+        if self._repo is not None:
             return
+        try:
+            self._repo = self._find_repo()
+            if self._repo is not None:
+                self._load()
+        except Exception as error:
+            self._report_adoption_failure(error)
+
+    def _find_repo(self) -> str | None:
+        if not self._directory.is_dir():
+            return None
         found = [
             path.name
             for path in self._directory.iterdir()
-            if path.is_dir() and (path / INIT_FILE).is_file() and not path.name.startswith(".")
+            if is_repository_name(path.name) and path.is_dir() and (path / INIT_FILE).is_file()
         ]
-        if len(found) == 1:
-            self._repo = found[0]
-            try:
-                self._load()
-            except Exception:
-                # The files stay on disk and ``repo_load`` reports the error.
-                pass
+        return found[0] if len(found) == 1 else None
+
+    def _report_adoption_failure(self, error: Exception) -> None:
+        logger.warning(
+            "Could not automatically load JIT repository at %s: %s: %s",
+            self.repo_path or self._directory,
+            type(error).__name__,
+            error,
+        )
 
     @property
     def repo(self) -> str | None:
@@ -664,8 +748,8 @@ class JITHarness(HarnessCalls):
         if problems:
             raise ValueError("; ".join(problems))
 
-    def _load(self) -> None:
-        """Make the repository's tools current and list its notes.
+    def _prepare_load(self, directory: Path) -> tuple[RepoScan, HostedRepo | None]:
+        """Scan and import without changing the request registry.
 
         The files are checked first, so a bad one fails the call before anything
         changes. When no Python source differs from what is imported, nothing is
@@ -677,33 +761,52 @@ class JITHarness(HarnessCalls):
         bodies run with ``_compiling`` set, which stops them from mutating the harness
         or dispatching tools. The host decides where the import happens.
         """
-        assert self._repo is not None
-        directory = self._directory / self._repo
         scan = scan_repo(directory)
         if self._loaded is not None and self._loaded.fingerprint == scan.fingerprint and not self._host.needs_reload:
             self._require_tools(scan)
-            self._resources = scan.resources
-            self._reveal()
-            return
-        self._compiling = True
+            return scan, None
+        with self._lock:
+            self._compiling = True
         try:
-            loaded = self._host.load(directory, scan, self)
+            return scan, self._host.load(directory, scan, self)
         finally:
-            self._compiling = False
-        management_clash = sorted(loaded.tools.keys() & self._management_names)
+            with self._lock:
+                self._compiling = False
+
+    def _apply_load(
+        self,
+        scan: RepoScan,
+        loaded: HostedRepo | None,
+        management_names: frozenset[str],
+        owner: AgentRunContext | None,
+        *,
+        publish: bool = True,
+    ) -> HostedRepo | None:
+        context = owner if self._context is owner else None
+        names = loaded.tools.keys() if loaded is not None else self._revived_names()
+        management_clash = names & management_names
         if management_clash:
-            loaded.close()
-            raise ValueError(f"Tool {management_clash[0]!r} is reserved for JIT management")
-        clash = sorted(loaded.tools.keys() & self._base_names)
+            raise ValueError(f"Tool {min(management_clash)!r} is reserved for JIT management")
+        clash = names & self._base_names
+        if context is not None:
+            # A policy hook may register a raw tool while the import is running.
+            # Distinguish our own wrappers from a replacement by that hook.
+            clash.update(
+                name
+                for name in names & context.tools.keys()
+                if id(context.tools[name].handler) not in self._wrapper_handlers
+            )
         if clash:
-            loaded.close()
-            raise ValueError(f"Tool {clash[0]!r} is already an application tool; choose another name")
+            raise ValueError(f"Tool {min(clash)!r} is already an application tool; choose another name")
+        if loaded is None:
+            self._resources = scan.resources
+            self._reveal(publish=publish and context is not None)
+            return None
         # A third-party host may import without going through ``repo.load_repo``, so the
         # declarations are enforced here too, against the same snapshot.
         assert scan.policy.manifest is not None
         problems = _tool_problems(scan.policy.manifest, scan.policy.banned, loaded.tools)
         if problems:
-            loaded.close()
             raise ValueError("; ".join(problems))
         self._resources = scan.resources
         previous, previous_names = self._loaded, set(self._dynamic)
@@ -713,29 +816,102 @@ class JITHarness(HarnessCalls):
         # A fresh version starts loaded, whatever state the old one was in.
         self._hidden = False
         self._unloaded -= previous_names | self._dynamic.keys()
-        context = self._context
-        if context is not None:
+        if context is not None and publish:
             for name in previous_names - self._dynamic.keys():
-                context.tools.pop(name, None)
+                registered = context.tools.get(name)
+                if registered is not None and id(registered.handler) in self._wrapper_handlers:
+                    context.tools.pop(name, None)
             for name in self._dynamic:
                 self._publish(name)
+        return previous
+
+    def _load(self) -> None:
+        assert self.repo_path is not None
+        scan, loaded = self._prepare_load(self.repo_path)
+        try:
+            previous = self._apply_load(scan, loaded, self._management_names, self._context)
+        except BaseException:
+            if loaded is not None:
+                loaded.close()
+            raise
         if previous is not None:
             previous.close()
 
-    def _reveal(self) -> None:
-        """Make every tool of the loaded version callable again, importing nothing."""
-        revived = set(self._dynamic) if self._hidden else self._unloaded & self._dynamic.keys()
+    def _start_load(self, *, adopt: bool = False) -> asyncio.Task[RepoResult | None]:
+        # The operation owns the reservation until the worker and any version cleanup
+        # finish. Cancellation detaches the request, not the uninterruptible import.
+        task = asyncio.create_task(
+            self._load_in_background(adopt=adopt, management_names=self._management_names, owner=self._context)
+        )
+        self._loading = task
+        task.add_done_callback(self._finish_load)
+        return task
+
+    def _finish_load(self, task: asyncio.Task[RepoResult | None]) -> None:
+        with self._lock:
+            if self._loading is task:
+                self._loading = None
+        if not task.cancelled():
+            task.exception()  # The request may have stopped awaiting this task.
+
+    async def _load_in_background(
+        self, *, adopt: bool, management_names: frozenset[str], owner: AgentRunContext | None
+    ) -> RepoResult | None:
+        try:
+            if adopt:
+                repo = await _run_sync_tool(self._find_repo)
+                with self._lock:
+                    self._repo = repo
+            directory = self.repo_path
+            if directory is None:
+                return None
+            scan, loaded = await _run_sync_tool(self._prepare_load, directory=directory)
+            to_close = loaded
+            try:
+                with self._lock:
+                    # Keep a successful version in the session cache even if its
+                    # caller detached. Only the active owner gets registrations.
+                    to_close = self._apply_load(scan, loaded, management_names, owner, publish=not adopt)
+                    return self._result()
+            finally:
+                if to_close is not None:
+                    await _run_sync_tool(to_close.close)
+        except Exception as error:
+            if not adopt:
+                raise
+            self._report_adoption_failure(error)
+            return None
+
+    async def _load_repo_async(self) -> RepoResult:
+        with self._lock:
+            self._check_mutation()
+            if self._repo is None:
+                raise ValueError("Create the repository first with repo_create")
+            task = self._start_load()
+        result = await asyncio.shield(task)
+        assert result is not None
+        return result
+
+    def _revived_names(self) -> set[str]:
+        return set(self._dynamic) if self._hidden else self._unloaded & self._dynamic.keys()
+
+    def _reveal(self, *, publish: bool) -> None:
+        """Restore loaded tools, publishing only for the request that owns the load."""
+        revived = self._revived_names()
         self._hidden = False
         self._unloaded -= revived
-        for name in revived:
-            self._publish(name)
+        if publish:
+            for name in revived:
+                self._publish(name)
 
     def load_repo(self) -> RepoResult:
         """Load the repository, or confirm it is loaded, and list what it provides.
 
-        Safe to call at any time. The answer always names the tools and describes the
-        Markdown notes under ``resources/`` (name, kind, description, path); the notes
-        are files the model reads itself, so none of them becomes a tool.
+        This method scans and imports synchronously. It raises ``RuntimeError``
+        if a background load is still in progress. The extension's ``repo_load``
+        tool runs that work off the event loop instead. The answer names the tools
+        and describes the Markdown notes under ``resources/`` (name, kind,
+        description, path); the notes are files the model reads, not tools.
 
         * **Not loaded yet**: every module below the package root is imported and each
           top-level ``@tool`` is registered.
@@ -785,8 +961,13 @@ class JITHarness(HarnessCalls):
         """Remove the repository's modules and import hook, and stop its child process.
 
         The files stay on disk. The harness can load them again afterwards.
+
+        Raises:
+            RuntimeError: A background repository load is still running.
         """
         with self._lock:
+            if self._loading is not None:
+                raise RuntimeError("This harness is loading its repository")
             if self._loaded is not None:
                 self._loaded.close()
                 self._loaded = None

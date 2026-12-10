@@ -104,11 +104,11 @@ def read_manifest(directory: Path) -> Manifest:
     """
     directory = Path(directory).absolute()
     path = directory / MANIFEST_FILE
-    if not path.is_file():
-        raise ValueError(
-            f"The repository has no {MANIFEST_FILE}; write name = {directory.name!r}, version and description there"
-        )
-    text = _read_text(path, MANIFEST_FILE)
+    text = _read_text(
+        path,
+        MANIFEST_FILE,
+        missing=f"The repository has no {MANIFEST_FILE}; write name = {directory.name!r}, version and description there",
+    )
     try:
         parsed = _toml.loads(text)
     except _toml.TOMLDecodeError as error:
@@ -226,15 +226,20 @@ def _tool_problems(manifest: Manifest, banned: Iterable[str], tools: Iterable[st
     return tuple(problems)
 
 
-def _read_text(path: Path, label: str) -> str:
-    """Read one policy file as UTF-8 text, without a byte-order mark."""
+def _read_text(path: Path, label: str, *, missing: str | None = None) -> str:
+    """Read one regular policy file as UTF-8 text, without a byte-order mark."""
     try:
-        if path.stat().st_size > MAX_FILE_BYTES:
+        info = path.stat()
+        if not S_ISREG(info.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        if info.st_size > MAX_FILE_BYTES:
             raise ValueError(f"{label} exceeds {MAX_FILE_BYTES} bytes")
         return path.read_text(encoding="utf-8").lstrip(_BOM)
     except UnicodeDecodeError as error:
         raise ValueError(f"{label} is not UTF-8: {error}") from error
     except OSError as error:
+        if missing is not None and isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            raise ValueError(missing) from error
         raise ValueError(f"{label} cannot be read: {error}") from error
 
 

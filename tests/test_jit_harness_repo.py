@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import importlib
 import json
+import os
 import sys
 from pathlib import Path
 from textwrap import dedent
@@ -17,8 +18,11 @@ from zett_agent.jit_harness import JITHarness, JITHarnessExtension
 from zett_agent.jit_harness.repo import (
     MANAGEMENT_NAMES,
     SKELETON,
+    RepoLoader,
     TextKind,
+    load_repo,
     parse_resource,
+    scan_repo,
     session_directory_name,
     validate_repo_name,
 )
@@ -529,15 +533,62 @@ def test_a_note_and_a_tool_may_share_a_name_since_only_one_of_them_is_a_tool(tmp
     harness.close()
 
 
-def test_a_repository_lists_at_most_fifty_notes(tmp_path):
+def test_a_repository_checks_the_note_limit_before_reading_any_notes(tmp_path, monkeypatch):
     harness = JITHarness(tmp_path)
     for index in range(51):
         put_resource(harness, f"n{index:02}", "Hint.", "body", reload=False)
-    with pytest.raises(ValueError, match="at most 50 resources; merge related notes"):
-        harness.load_repo()
-    (repo_dir(harness) / "resources" / "n50.md").unlink()
-    assert len(harness.load_repo()["resources"]) == 50
-    harness.close()
+    folder = repo_dir(harness) / "resources"
+    read_text = Path.read_text
+
+    def reject_note_reads(path, *args, **kwargs):
+        assert path.parent != folder, f"Read {path.name} before checking the note limit"
+        return read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", reject_note_reads)
+        with pytest.raises(ValueError, match="at most 50 resources; merge related notes"):
+            harness.load_repo()
+
+    (folder / "n50.md").unlink()
+    (folder / "directory.md").mkdir()
+    (folder / "link.md").symlink_to(folder / "n00.md")
+    (folder / "dangling.md").symlink_to(folder / "missing.md")
+    (folder / "ignored.txt").write_text("not a note", encoding="utf-8")
+    try:
+        assert [item["name"] for item in harness.load_repo()["resources"]] == [f"n{i:02}" for i in range(50)]
+    finally:
+        harness.close()
+
+
+def test_a_symlinked_resources_directory_is_ignored(tmp_path):
+    harness = JITHarness(tmp_path)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "outside.md").write_text("---\ndescription: Outside.\n---\nbody", encoding="utf-8")
+    (repo_dir(harness) / "resources").symlink_to(target, target_is_directory=True)
+    try:
+        assert harness.load_repo()["resources"] == []
+    finally:
+        harness.close()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+def test_a_fifo_with_a_markdown_suffix_is_not_read(tmp_path, monkeypatch):
+    harness = JITHarness(tmp_path)
+    put_resource(harness, "note", "Hint.", "body", reload=False)
+    fifo = repo_dir(harness) / "resources" / "pipe.md"
+    os.mkfifo(fifo)
+    read_text = Path.read_text
+
+    def reject_fifo_read(path, *args, **kwargs):
+        assert path != fifo, "Reading a FIFO would block"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", reject_fifo_read)
+    try:
+        assert [item["name"] for item in harness.load_repo()["resources"]] == ["note"]
+    finally:
+        harness.close()
 
 
 def test_a_broken_resource_fails_the_load_before_anything_is_imported(tmp_path):
@@ -564,6 +615,78 @@ def test_module_names_must_be_importable(tmp_path, relative, message):
     path.write_text("x = 1\n")
     with pytest.raises(ValueError, match=message):
         harness.load_repo()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+@pytest.mark.parametrize("name", ["__init__.py", "tool.py"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_fifo_sources_are_rejected_without_reading(tmp_path, monkeypatch, name, linked):
+    repo = repo_dir(JITHarness(tmp_path))
+    source = repo / name
+    source.unlink(missing_ok=True)
+    fifo = tmp_path / "pipe" if linked else source
+    os.mkfifo(fifo)
+    if linked:
+        source.symlink_to(fifo)
+    read_bytes = Path.read_bytes
+
+    def reject_fifo_read(path):
+        assert path not in {source, fifo}, "Reading a FIFO would block"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", reject_fifo_read)
+    with pytest.raises(ValueError, match=rf"{name} must be a regular file"):
+        scan_repo(repo)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+def test_a_package_initializer_replaced_after_scanning_cannot_become_a_namespace(tmp_path, monkeypatch):
+    harness = JITHarness(tmp_path)
+    repo = repo_dir(harness)
+    package = repo / "nested"
+    package.mkdir()
+    source = package / "__init__.py"
+    source.touch()
+    scan = scan_repo(repo)
+    source.unlink()
+    os.mkfifo(source)
+    get_data = RepoLoader.get_data
+
+    def reject_fifo_read(loader, path):
+        assert Path(path) != source, "Reading a FIFO would block"
+        return get_data(loader, path)
+
+    monkeypatch.setattr(RepoLoader, "get_data", reject_fifo_read)
+    with pytest.raises(ValueError, match=r"nested/__init__\.py must be a regular file"):
+        load_repo(repo, harness, scan)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+def test_the_loader_rechecks_the_source_before_reading(tmp_path, monkeypatch):
+    source = tmp_path / "tool.py"
+    source.touch()
+    loader = RepoLoader("tool", str(source), JITHarness(tmp_path))
+    source.unlink()
+    os.mkfifo(source)
+
+    def reject_fifo_read(path):
+        pytest.fail("Reading a FIFO would block")
+
+    monkeypatch.setattr(loader, "get_data", reject_fifo_read)
+    with pytest.raises(ValueError, match=r"tool\.py must be a regular file"):
+        loader.get_code("tool")
+
+
+def test_symlinks_to_regular_sources_are_scanned_and_imported(tmp_path):
+    harness = JITHarness(tmp_path)
+    repo = repo_dir(harness)
+    source = tmp_path / "source.txt"
+    source.write_text(HEADER + '@tool(guidelines="A.")\ndef a() -> int:\n    """A."""\n    return 1\n')
+    (repo / "tool.py").symlink_to(source)
+    try:
+        assert harness.load_repo()["tools"] == ["a"]
+    finally:
+        harness.close()
 
 
 def test_a_repository_must_stay_a_package_and_stay_within_limits(tmp_path):
@@ -1024,6 +1147,20 @@ def test_several_repositories_in_one_session_directory_are_not_guessed(tmp_path)
     harness = JITHarness(tmp_path / "twins", tools=[add])
     harness._adopt_existing()
     assert harness.repo is None
+
+
+def test_adoption_ignores_packages_with_invalid_repository_names(tmp_path):
+    seed_repo(tmp_path, "resumed", {"twice": TWICE}, name="kit")
+    backup = tmp_path / "resumed" / "old backup"
+    backup.mkdir()
+    (backup / "__init__.py").touch()
+    harness = JITHarness(tmp_path / "resumed", tools=[add])
+    try:
+        harness._adopt_existing()
+        assert harness.repo == "kit"
+        assert harness.describe("twice")["status"] == "loaded"
+    finally:
+        harness.close()
 
 
 def test_forgetting_a_session_closes_its_modules_but_keeps_its_files(tmp_path):

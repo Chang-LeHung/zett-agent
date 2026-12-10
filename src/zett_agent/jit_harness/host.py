@@ -437,6 +437,9 @@ class SubprocessToolHost(JITToolHost):
         #: last fingerprint describes; one that is still starting, or whose import failed, has
         #: not, so ``needs_reload`` must not trust it.
         self._repo_process: subprocess.Popen[bytes] | None = None
+        # The state lock guards the current process and its pending requests. Never
+        # hold it during pipe I/O or while waiting for a reply.
+        self._state_lock = threading.Lock()
         self._pending: dict[int, _Pending] = {}
         self._next_id = 0
         self._write_lock = threading.Lock()
@@ -462,15 +465,17 @@ class SubprocessToolHost(JITToolHost):
         self._stop()
         process = self._start(directory)
         try:
-            reply = self._request_sync({"op": "load", "directory": str(directory)}, self.load_timeout)
+            reply = self._request_sync(process, {"op": "load", "directory": str(directory)}, self.load_timeout)
             specs = self._specs_of(reply)
         except BaseException:
             # A child that never imported anything must not outlive this call, or the next
             # load would find a live process holding no repository.
             self._stop_if(process)
             raise
-        tools = {spec.name: spec.build(self._invoker(spec.name)) for spec in specs}
-        self._repo_process = process
+        tools = {spec.name: spec.build(self._invoker(process, spec.name)) for spec in specs}
+        with self._state_lock:
+            if self._process is process:
+                self._repo_process = process
         # The version can still be refused by the harness (a clashing name, a declaration
         # the repository breaks). Releasing it then stops this child, so the tools of the
         # version that stays registered fail fast instead of running the refused code.
@@ -489,8 +494,7 @@ class SubprocessToolHost(JITToolHost):
         started, so this is a no-op there; a refused version still owns the process, and
         releasing it takes that process down.
         """
-        if self._process is process:
-            self._stop()
+        self._stop(process)
 
     def _start(self, directory: Path) -> subprocess.Popen[bytes]:
         """Start a new child and return it; the caller has stopped any earlier one."""
@@ -505,7 +509,7 @@ class SubprocessToolHost(JITToolHost):
             env = dict(command.env)
             cwd = str(command.cwd)
             preexec = command.preexec
-        self._process = subprocess.Popen(
+        process = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -515,9 +519,13 @@ class SubprocessToolHost(JITToolHost):
             start_new_session=True,
             bufsize=0,
         )
-        self._reader = threading.Thread(target=self._read_frames, name="zett-jit-child", daemon=True)
-        self._reader.start()
-        return self._process
+        with self._state_lock:
+            self._process = process
+            self._reader = threading.Thread(
+                target=self._read_frames, args=(process,), name="zett-jit-child", daemon=True
+            )
+            self._reader.start()
+        return process
 
     @property
     def needs_reload(self) -> bool:
@@ -541,11 +549,19 @@ class SubprocessToolHost(JITToolHost):
         env["PYTHONUNBUFFERED"] = "1"
         return env
 
-    def _stop(self) -> None:
-        process, self._process = self._process, None
-        self._repo_process = None
-        if process is None:
-            return
+    def _detach_current(self) -> dict[int, _Pending]:
+        """Detach the current generation while holding the state lock."""
+        self._process = self._repo_process = None
+        self._loop = None
+        pending, self._pending = self._pending, {}
+        return pending
+
+    def _stop(self, expected: subprocess.Popen[bytes] | None = None) -> None:
+        with self._state_lock:
+            process = self._process
+            if process is None or (expected is not None and process is not expected):
+                return
+            requests = self._detach_current()
         try:
             if process.poll() is None:
                 try:
@@ -557,9 +573,8 @@ class SubprocessToolHost(JITToolHost):
             # processes that outlived the interpreter, and nothing else would reach them.
             _terminate_tree(process)
         finally:
-            for pending in list(self._pending.values()):
+            for pending in requests.values():
                 pending.fail(JITHostCrashed("The repository process was stopped"))
-            self._pending.clear()
             for stream in (process.stdin, process.stdout):
                 try:
                     if stream is not None:
@@ -571,13 +586,31 @@ class SubprocessToolHost(JITToolHost):
 
     async def invoke(self, name: str, arguments: dict[str, JsonValue]) -> ToolResult:
         """Run one tool in the child process and return its decoded result."""
-        return await self._request(
-            {"op": "invoke", "name": name, "arguments": encode_value(arguments)}, self.call_timeout
-        )
+        return await self._invoke_on(self._process, name, arguments)
 
-    def _invoker(self, name: str) -> Callable[[dict[str, JsonValue]], Awaitable[ToolResult]]:
+    async def _invoke_on(
+        self, process: subprocess.Popen[bytes] | None, name: str, arguments: dict[str, JsonValue]
+    ) -> ToolResult:
+        frame = {"op": "invoke", "name": name, "arguments": encode_value(arguments)}
+        pending = self._send(process, frame, loop=asyncio.get_running_loop())
+        timeout = self.call_timeout
+        try:
+            reply = await asyncio.wait_for(asyncio.wrap_future(pending.future), timeout)
+        except asyncio.CancelledError:
+            with self._state_lock:
+                if self._process is process:
+                    self._pending.pop(pending.identifier, None)
+            raise
+        except (TimeoutError, asyncio.TimeoutError):
+            self._kill(process, f"The repository process did not answer within {timeout:g} seconds")
+            raise JITHostTimeout(f"A repository tool ran for more than {timeout:g} seconds and was stopped") from None
+        return decode_value(reply.get("value"))
+
+    def _invoker(
+        self, process: subprocess.Popen[bytes], name: str
+    ) -> Callable[[dict[str, JsonValue]], Awaitable[ToolResult]]:
         async def invoke(arguments: dict[str, JsonValue]) -> ToolResult:
-            return await self.invoke(name, arguments)
+            return await self._invoke_on(process, name, arguments)
 
         return invoke
 
@@ -593,38 +626,38 @@ class SubprocessToolHost(JITToolHost):
             specs.append(ToolSpec.from_json(item))
         return specs
 
-    async def _request(self, frame: dict[str, JsonValue], timeout: float | None) -> JsonValue:
-        """Send one request and await its reply, killing the child if it runs out of time."""
-        if self._process is None or self._process.poll() is not None:
-            raise JITHostCrashed("The repository process is not running; load the repository again")
-        self._loop = asyncio.get_running_loop()
-        pending = self._send(frame)
-        try:
-            reply = await asyncio.wait_for(asyncio.wrap_future(pending.future), timeout)
-        except (TimeoutError, asyncio.TimeoutError):
-            self._kill(f"The repository process did not answer within {timeout:g} seconds")
-            raise JITHostTimeout(f"A repository tool ran for more than {timeout:g} seconds and was stopped") from None
-        return decode_value(reply.get("value"))
-
-    def _request_sync(self, frame: dict[str, JsonValue], timeout: float | None) -> Mapping[str, JsonValue]:
-        pending = self._send(frame)
+    def _request_sync(
+        self, process: subprocess.Popen[bytes], frame: dict[str, JsonValue], timeout: float | None
+    ) -> Mapping[str, JsonValue]:
+        pending = self._send(process, frame)
         try:
             return pending.future.result(timeout)
         except FutureTimeout:
-            self._kill(f"The repository process did not load within {timeout} seconds")
+            self._kill(process, f"The repository process did not load within {timeout} seconds")
             raise JITHostTimeout("The repository took too long to import and was stopped") from None
 
-    def _send(self, frame: dict[str, JsonValue]) -> _Pending:
-        process = self._process
-        assert process is not None
-        self._next_id += 1
-        identifier = self._next_id
-        pending = _Pending(identifier)
-        self._pending[identifier] = pending
+    def _send(
+        self,
+        process: subprocess.Popen[bytes] | None,
+        frame: dict[str, JsonValue],
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> _Pending:
+        with self._state_lock:
+            if process is None or self._process is not process or process.poll() is not None:
+                raise JITHostCrashed("The repository process is not running; load the repository again")
+            if loop is not None:
+                self._loop = loop
+            self._next_id += 1
+            identifier = self._next_id
+            pending = _Pending(identifier)
+            self._pending[identifier] = pending
         try:
             self._write({**frame, "v": PROTOCOL_VERSION, "id": identifier}, process)
-        except (BrokenPipeError, OSError) as error:
-            self._pending.pop(identifier, None)
+        except (OSError, ValueError) as error:
+            with self._state_lock:
+                if self._process is process:
+                    self._pending.pop(identifier, None)
             raise JITHostCrashed("The repository process exited before the request could be sent") from error
         return pending
 
@@ -637,42 +670,45 @@ class SubprocessToolHost(JITToolHost):
             stream.write(line)
             stream.flush()
 
-    def _read_frames(self) -> None:
+    def _read_frames(self, process: subprocess.Popen[bytes]) -> None:
         """Read replies and nested calls until the pipe closes, then fail what is waiting."""
-        process = self._process
-        if process is None or process.stdout is None:  # pragma: no cover - guarded by _start
+        if process.stdout is None:  # pragma: no cover - guarded by _start
             return
         try:
             for line in process.stdout:
                 if len(line) > MAX_FRAME_BYTES:
-                    self._kill("The repository process sent a frame that is too large")
+                    self._kill(process, "The repository process sent a frame that is too large")
                     return
                 if not line.strip():
                     continue
-                self._on_frame(json.loads(line))
+                self._on_frame(process, json.loads(line))
         except (OSError, ValueError):
             pass
         finally:
             code = process.poll()
-            for pending in list(self._pending.values()):
+            requests: dict[int, _Pending] = {}
+            with self._state_lock:
+                if self._process is process:
+                    requests, self._pending = self._pending, {}
+            for pending in requests.values():
                 pending.fail(
                     JITHostCrashed(f"The repository process exited (status {code}) before answering; load it again")
                 )
-            self._pending.clear()
 
-    def _on_frame(self, frame: JsonValue) -> None:
+    def _on_frame(self, process: subprocess.Popen[bytes], frame: JsonValue) -> None:
         if not isinstance(frame, Mapping):
-            self._kill("The repository process sent a frame that is not an object")
+            self._kill(process, "The repository process sent a frame that is not an object")
             return
         if frame.get("v") != PROTOCOL_VERSION:
-            self._kill("The repository process speaks a different protocol version")
+            self._kill(process, "The repository process speaks a different protocol version")
             return
         if "reply_to" in frame:
             reply_to = frame["reply_to"]
             if not isinstance(reply_to, int):
-                self._kill("The repository process answered without a request id")
+                self._kill(process, "The repository process answered without a request id")
                 return
-            pending = self._pending.pop(reply_to, None)
+            with self._state_lock:
+                pending = self._pending.pop(reply_to, None) if self._process is process else None
             if pending is None:
                 return
             if frame.get("ok"):
@@ -684,30 +720,35 @@ class SubprocessToolHost(JITToolHost):
                 pending.fail(ValueError(message) if frame.get("kind") == "load" else JITHostError(message))
             return
         if frame.get("op") == "call":
-            self._answer_call(frame)
+            self._answer_call(process, frame)
             return
-        self._kill(f"The repository process sent an unknown frame: {frame.get('op')!r}")
+        self._kill(process, f"The repository process sent an unknown frame: {frame.get('op')!r}")
 
-    def _answer_call(self, frame: Mapping[str, JsonValue]) -> None:
+    def _answer_call(self, process: subprocess.Popen[bytes], frame: Mapping[str, JsonValue]) -> None:
         """Run one nested ``harness`` call in the agent and send its result back."""
-        loop, dispatch = self._loop, self._dispatch
+        with self._state_lock:
+            if self._process is not process:
+                return
+            loop, dispatch = self._loop, self._dispatch
         if loop is None or dispatch is None or loop.is_closed():
-            self._kill("The repository process asked the agent for a tool call too early")
+            self._kill(process, "The repository process asked the agent for a tool call too early")
             return
         name, arguments, identifier = frame.get("name"), frame.get("arguments"), frame.get("id")
         if not isinstance(name, str) or not isinstance(identifier, int):
-            self._kill("The repository process sent a malformed tool call")
+            self._kill(process, "The repository process sent a malformed tool call")
             return
         try:
             decoded = decode_value(arguments)
         except JITHostError as error:
-            self._kill(str(error))
+            self._kill(process, str(error))
             return
         if not isinstance(decoded, Mapping):
-            self._kill("The repository process sent tool arguments that are not a mapping")
+            self._kill(process, "The repository process sent tool arguments that are not a mapping")
             return
 
         async def answer() -> None:
+            if self._process is not process:
+                return
             try:
                 value = await dispatch(name, dict(decoded))
                 frame_out = {"v": PROTOCOL_VERSION, "reply_to": identifier, "ok": True, "value": encode_value(value)}
@@ -718,23 +759,23 @@ class SubprocessToolHost(JITToolHost):
                     "ok": False,
                     "error": f"{type(error).__name__}: {error}",
                 }
-            process = self._process
-            if process is not None and process.poll() is None:
+            if self._process is process and process.poll() is None:
                 try:
                     self._write(frame_out, process)
-                except (BrokenPipeError, OSError):  # pragma: no cover - the child died mid-call
+                except (OSError, ValueError):  # pragma: no cover - the child died mid-call
                     pass
 
         asyncio.run_coroutine_threadsafe(answer(), loop)
 
-    def _kill(self, reason: str) -> None:
-        process, self._process = self._process, None
-        self._repo_process = None
-        if process is not None and process.poll() is None:
-            _terminate_tree(process)
-        for pending in list(self._pending.values()):
+    def _kill(self, process: subprocess.Popen[bytes] | None, reason: str) -> None:
+        with self._state_lock:
+            if process is None or self._process is not process:
+                return
+            requests = self._detach_current()
+            if process.poll() is None:
+                _terminate_tree(process)
+        for pending in requests.values():
             pending.fail(JITHostCrashed(reason))
-        self._pending.clear()
 
 
 def _terminate_tree(process: subprocess.Popen[bytes]) -> None:

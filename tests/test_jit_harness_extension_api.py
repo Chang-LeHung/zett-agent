@@ -550,7 +550,7 @@ def test_the_notes_catalog_is_bounded_and_names_the_remaining_notes():
     ]
     catalog = render_note_catalog(resources)
     assert len(catalog) <= MAX_NOTE_CATALOG_CHARS
-    assert "more note(s); call `repo_load` for the complete, untruncated list." in catalog
+    assert "more note(s)." in catalog
     assert "note-49" not in catalog
 
     short = [
@@ -563,7 +563,7 @@ def test_the_notes_catalog_is_bounded_and_names_the_remaining_notes():
         for index in range(20)
     ]
     bounded = render_note_catalog(short, limit=500)
-    assert "more note(s); call `repo_load` for the complete, untruncated list." in bounded
+    assert "more note(s)." in bounded
     assert len(bounded) <= 500
     assert render_note_catalog(short, limit=50) == ""
     full = render_note_catalog(short)
@@ -587,6 +587,6 @@ def test_the_catalog_drops_entries_rather_than_omit_the_summary():
     # One entry fits exactly, but its closing line does not: drop it rather than truncate it.
     assert render_note_catalog(notes, limit=len(one)) == ""
     assert render_note_catalog(notes, limit=len(one) - 1) == ""
-    summary = "- 1 more note(s); call `repo_load` for the complete, untruncated list."
+    summary = "- 1 more note(s)."
     exact = render_note_catalog(notes, limit=len(one) + len(summary) + 1)
     assert exact == one + "\n" + summary

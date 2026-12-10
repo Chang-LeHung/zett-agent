@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -43,7 +44,6 @@ _INSTRUCTIONS = _TOOL_SECTION.sub(lambda section: section[2] + "\n", _INSTRUCTIO
 # Preserve the existing instructions/notes_catalog subclass signatures. This is
 # scoped to synchronous rendering, never held across an await or a model call.
 _OFFERED_MANAGEMENT: ContextVar[set[str] | None] = ContextVar("jit_offered_management", default=None)
-_LOAD_NOTES_HINT = "; call `repo_load` for the complete, untruncated list"
 
 
 def _system_section_end(messages: Sequence[AnyMessage]) -> int:
@@ -114,9 +114,7 @@ def render_note_catalog(resources: Sequence[ResourceInfo], *, limit: int = MAX_N
         return "\n".join(header + selected)
     while selected:
         omitted = len(entries) - len(selected)
-        offered = _OFFERED_MANAGEMENT.get()
-        hint = _LOAD_NOTES_HINT if offered is None or "repo_load" in offered else ""
-        summary = f"- {omitted} more note(s){hint}."
+        summary = f"- {omitted} more note(s)."
         if used + len(summary) <= limit:
             return "\n".join(header + selected + [summary])
         used -= len(selected.pop()) + 1
@@ -212,10 +210,10 @@ class JITHarnessExtension(AgentExtension):
             out of the agent and to bound what the code may touch.
         max_sessions: How many sessions may keep a harness in memory at once. A new
             session closes the harness that has gone unused the longest, as long as
-            no request is running in it, which is what releases a session's child
-            process. Sessions are also released explicitly with
-            :meth:`forget_session`. When every other session is mid-request the cap
-            is exceeded rather than dropping live work.
+            it has neither a bound request nor a pending repository load. Closing
+            releases the session's child process. Sessions are also released
+            explicitly with :meth:`forget_session`. When every other session is busy,
+            the cap is exceeded rather than dropping live work.
 
     A session's resources live as long as it does:
 
@@ -337,58 +335,95 @@ class JITHarnessExtension(AgentExtension):
         return self._root / session_directory_name(session_id)
 
     def forget_session(self, session_id: str) -> None:
-        """Release an idle in-memory toolbox; this does not delete its files."""
+        """Release an idle in-memory toolbox without deleting its files.
+
+        Raises ``RuntimeError`` while :attr:`JITHarness.busy` is true.
+        """
         with self._lock:
             harness = self.get_harness(session_id)
-            if harness.active:
-                raise RuntimeError("Cannot forget a harness with an active request")
+            if harness.busy:
+                raise RuntimeError("Cannot forget a harness with an active request or repository load")
             harness.close()
             del self._sessions[session_id]
             self._last_used.pop(session_id, None)
             self._last_bans.pop(session_id, None)
 
-    def _release_stalest(self, incoming: str) -> None:
-        """Make room for one more session by closing the least recently used idle one.
-
-        A harness with a request in flight is never closed, so the cap is soft: when
-        every other session is busy the new one is added anyway, because refusing it
-        would fail the request that is already running.
-        """
+    def _take_stale_sessions(self, incoming: str, evicted: list[JITHarness]) -> None:
+        """Remove idle cache entries; the caller closes them outside the lock."""
         while len(self._sessions) >= self._max_sessions:
             candidates = [
                 (self._last_used.get(session, 0.0), session)
                 for session, harness in self._sessions.items()
-                if session != incoming and not harness.active
+                if session != incoming and not harness.busy
             ]
             if not candidates:
                 return
             _, stale = min(candidates)
-            harness = self._sessions.pop(stale)
+            evicted.append(self._sessions.pop(stale))
             self._last_used.pop(stale, None)
             self._last_bans.pop(stale, None)
-            harness.close()
 
     async def on_tool(self, context: AgentRunContext) -> None:
-        """Rebind current base tools, mount wrappers, and remove unloaded tools."""
+        """Mount request tools after any detached repository load finishes.
+
+        Repository discovery and import run off the event loop. Another bound
+        request for the same session is rejected rather than waited on.
+        """
         session_id = context.session_id
-        with self._lock:
-            harness = self._sessions.get(session_id)
-            if harness is None:
-                self._release_stalest(session_id)
-                harness = JITHarness(
-                    self.session_directory(session_id),
-                    manage_base_tools=self._manage_base_tools,
-                    max_call_depth=self._max_call_depth,
-                    error_capacity=self._error_capacity,
-                    error_message_chars=self._error_message_chars,
-                    call_capacity=self._call_capacity,
-                    host=self._host_factory() if self._host_factory is not None else None,
-                )
-                self._sessions[session_id] = harness
-            self._last_used[session_id] = monotonic()
-            tools = tuple(self.management_tools(harness))
-            self._check_guidance_tool(tools)
-            harness.attach(context, tools)
+        evicted: list[JITHarness] = []
+        reserved: JITHarness | None = None
+        try:
+            try:
+                while True:
+                    # Look up the session again after waiting: the previous harness
+                    # may have been forgotten, evicted, or bound by another request.
+                    with self._lock:
+                        harness = self._sessions.get(session_id)
+                        if harness is None:
+                            harness = JITHarness(
+                                self.session_directory(session_id),
+                                manage_base_tools=self._manage_base_tools,
+                                max_call_depth=self._max_call_depth,
+                                error_capacity=self._error_capacity,
+                                error_message_chars=self._error_message_chars,
+                                call_capacity=self._call_capacity,
+                                host=self._host_factory() if self._host_factory is not None else None,
+                            )
+                            self._take_stale_sessions(session_id, evicted)
+                            self._sessions[session_id] = harness
+                        self._last_used[session_id] = monotonic()
+                        pending = harness._detached_load()
+                        if pending is None:
+                            tools = tuple(self.management_tools(harness))
+                            self._check_guidance_tool(tools)
+                            adoption = harness._begin_attach(context, tools)
+                            reserved = harness
+                            break
+                    if pending.get_loop() is not asyncio.get_running_loop():
+                        raise RuntimeError("This session's repository is loading in another event loop")
+                    try:
+                        await asyncio.shield(pending)
+                    except Exception:
+                        # Only a completed load's error belongs to its original caller.
+                        if not pending.done():
+                            raise
+                if adoption is not None:
+                    await harness._finish_attach(context, adoption)
+            finally:
+                if evicted:
+                    await asyncio.to_thread(self._close_evicted, evicted)
+        except BaseException:
+            if reserved is not None:
+                reserved.detach(context)
+            raise
+
+    @staticmethod
+    def _close_evicted(evicted: list[JITHarness]) -> None:
+        for harness in evicted:
+            try:
+                harness.close()
+            except Exception:
+                logger.exception("Failed to close evicted JIT repository at %s", harness.repo_path)
 
     async def on_state(self, context: AgentRunContext) -> None:
         """Snapshot runtime bans and adopt tools registered by later setup hooks."""
@@ -487,8 +522,8 @@ class JITHarnessExtension(AgentExtension):
         tool serial, and classifies their names as management, so repository
         tools cannot shadow them.
 
-        Called once per request, before :meth:`JITHarness.attach`. Keep the
-        returned set deterministic for one session: changing it between
+        Called once per request, before the request is bound to the harness.
+        Keep the returned set deterministic for one session: changing it between
         requests changes the model-facing prompt and the guidance condition.
         """
         return self._management_tools(harness)
@@ -582,7 +617,7 @@ class JITHarnessExtension(AgentExtension):
             An existing repository is returned as it is; if it has no MANIFEST, a starter
             one is written. A new one carries a starter MANIFEST too; edit it as the
             repository grows, and add BAN_TOOLS to forbid tool names. Write modules into
-            the path with your file tools, then call repo_load.
+            the returned path with your file tools.
 
             Args:
                 repo: Directory name, 1–64 letters, digits, underscores, or hyphens.
@@ -610,10 +645,9 @@ class JITHarnessExtension(AgentExtension):
                 repo_load()
 
             Guidelines:
-                - Call after every edit; a failed load keeps the previous version and names the file and line, or the declaration it rejects.
-                - Call it first in a resumed session to see which tools and notes already exist.
+                - Call after writing or editing repository files.
             """
-            return harness.load_repo()
+            return await harness._load_repo_async()
 
         @tool(execution_mode=ToolExecutionMode.SERIAL)
         async def repo_unload() -> RepoResult:
@@ -623,7 +657,7 @@ class JITHarnessExtension(AgentExtension):
                 repo_unload()
 
             Guidelines:
-                - Unload when the tools are no longer needed; repo_load restores them.
+                - Unload when the tools are no longer needed.
             """
             return harness.unload_repo()
 
@@ -647,9 +681,6 @@ class JITHarnessExtension(AgentExtension):
             """
             return harness.profile_tools(names)
 
-        if self._enforce_ban_tools:
-            # Description placement can copy this rule before we render the block.
-            repo_unload = replace(repo_unload, guidelines=("Unload when the tools are no longer needed.",))
         return (repo_create, repo_load, repo_unload, profile_tools)
 
     async def on_model_request(
@@ -677,7 +708,11 @@ class JITHarnessExtension(AgentExtension):
             self.guidance_tool in context._banned_tool_names and bool(offered & harness.management_names)
         )
         guidance_extension = self._guidance_extension(context)
-        refresh_guidance = bool(context._banned_tool_names)
+        refresh_guidance = bool(context._banned_tool_names) or any(
+            isinstance(message, SystemMessage)
+            and (message.attributes.get(_GUIDANCE_KEY) or message.attributes.get("tool_guidelines"))
+            for message in request.messages
+        )
         if not show_harness and not refresh_guidance:
             filtered = request
         else:
@@ -693,14 +728,12 @@ class JITHarnessExtension(AgentExtension):
                 # markers sit on messages that carry guidance and nothing else.
                 or not (message.attributes.get(_GUIDANCE_KEY) or message.attributes.get("tool_guidelines"))
             )
-            if show_harness and self._enforce_ban_tools:
+            if show_harness:
                 token = _OFFERED_MANAGEMENT.set(offered & harness.management_names)
                 try:
                     guidance = self._guidance(harness, guidance)
                 finally:
                     _OFFERED_MANAGEMENT.reset(token)
-            elif show_harness:
-                guidance = self._guidance(harness, guidance)
             if guidance:
                 instructions = SystemMessage(
                     content=guidance,
@@ -726,11 +759,7 @@ class JITHarnessExtension(AgentExtension):
         """
         parts = [self.instructions(harness)]
         if (path := harness.repo_path) is not None:
-            location = f"Your repository is `{harness.repo}` at `{path}`."
-            offered = _OFFERED_MANAGEMENT.get()
-            if offered is None or "repo_load" in offered:
-                location += " `repo_load` lists its tools and notes."
-            parts.append(location)
+            parts.append(f"Your repository is `{harness.repo}` at `{path}`.")
         if notes := self.notes_catalog(harness):
             parts.append(notes)
         if guidance:

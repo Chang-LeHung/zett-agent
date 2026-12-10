@@ -73,8 +73,8 @@ msgid "``repo_load()``"
 msgstr "``repo_load()``"
 
 #: ../../learn/jit-harness.rst:76
-msgid "Load the package and list what it provides: the names of its tools, and each Markdown note with its kind, description and path. Refuses a repository that ``MANIFEST`` or ``BAN_TOOLS`` rules out. Call it after each edit, or first in a resumed session. Calling it again changes nothing unless a Python file changed; see :ref:`jit-load`."
-msgstr "加载这个包并列出它提供的内容：工具的名字，以及每份 Markdown 笔记的 kind、描述和路径。被 ``MANIFEST`` 或 ``BAN_TOOLS``\\ 判定为不合法的仓库会被拒绝。每次编辑之后调用，或在恢复的会话中最先调用。再次调用不会改变任何东西，除非有 Python 文件变了；参见 :ref:`jit-load`\\ 。"
+msgid "Load the package and list what it provides: the names of its tools, and each Markdown note with its kind, description and path. Refuses a repository that ``MANIFEST`` or ``BAN_TOOLS`` rules out. Call it after edits, to list notes, or to diagnose a load failure. A resumed session can use automatically loaded tools without calling it first. If Python source is unchanged, it refreshes the listing without re-importing; see :ref:`jit-load`."
+msgstr "加载这个包并列出它提供的内容：工具的名字，以及每份 Markdown 笔记的类型、描述和路径。被 ``MANIFEST`` 或 ``BAN_TOOLS``\\ 判定为不合法的仓库会被拒绝。编辑后，以及需要列出笔记或诊断加载失败时调用。恢复会话后，可以直接使用已自动加载的工具，无需先调用此工具。如果 Python 源码未变，只刷新列表，不重新导入；参见 :ref:`jit-load`\\ 。"
 
 #: ../../learn/jit-harness.rst:77
 msgid "``repo_unload()``"
@@ -325,8 +325,8 @@ msgid "A note is not a tool. ``repo_load`` lists each one as a :class:`~zett_age
 msgstr "笔记不是工具。 ``repo_load`` 把每份笔记列为一个 :class:`~zett_agent.jit_harness.results.ResourceInfo`\\ ，其中没有正文："
 
 #: ../../learn/jit-harness.rst:363
-msgid "The model opens the file with its own file tools when a description fits the task, and reads only what it needs. Nothing about the body is registered or injected into a request, and the harness never reads it past the front matter. The metadata stays out of the request too, unless a subclass opts in to a catalog; see :ref:`jit-customize-control-surface`. Follow a workflow only after checking that it applies and is safe: it cannot grant permissions or make an unloaded dependency available. A note may share a name with a tool, because only one of them is a tool. Every description is repeated in each ``repo_load`` answer, so a repository lists at most 50 notes; more fails the load, and so does an unknown ``kind`` (the error lists the valid ones) or a note with no front matter."
-msgstr "模型在某份描述符合任务时，用自己的文件工具打开该文件，并只读需要的部分。正文不会被注册，也不会被注入请求，harness 除了 front matter 之外也不会读取它。元数据同样不会进入请求，除非子类选择启用目录；参见 :ref:`jit-customize-control-surface`\\ 。只有在确认工作流适用且安全之后才去遵循它：它不能授予权限，也不能让已卸载的依赖变得可用。笔记可以和工具同名，因为二者之中只有一个是工具。每条描述都会在每次 ``repo_load`` 的返回中重复出现，因此一个仓库最多列出 50 份笔记；超过会让加载失败，未知的 ``kind``\\ （错误信息会列出有效的取值）或没有 front matter 的笔记也会。"
+msgid "The model opens the file with its own file tools when a description fits the task, and reads only what it needs. Nothing about the body is registered or injected into a request, and the harness never reads it past the front matter. The metadata stays out of the request too, unless a subclass opts in to a catalog; see :ref:`jit-customize-control-surface`. Follow a workflow only after checking that it applies and is safe: it cannot grant permissions or make an unloaded dependency available. A note may share a name with a tool, because only one of them is a tool. Every description is repeated in each ``repo_load`` answer, so a repository lists at most 50 notes; more fails the load, and so does an unknown ``kind`` (the error lists the valid ones) or a note with no front matter. Only regular Markdown files in a real ``resources/`` directory count; symlinks and special files are ignored."
+msgstr "模型在某份描述符合任务时，用自己的文件工具打开该文件，并只读需要的部分。正文不会被注册，也不会被注入请求，harness 除了 front matter 之外也不会读取它。元数据同样不会进入请求，除非子类选择启用目录；参见 :ref:`jit-customize-control-surface`\\ 。只有在确认工作流适用且安全之后才去遵循它：它不能授予权限，也不能让已卸载的依赖变得可用。笔记可以和工具同名，因为二者之中只有一个是工具。每条描述都会在每次 ``repo_load`` 的返回中重复出现，因此一个仓库最多列出 50 份笔记；超过会让加载失败，未知的 ``kind``\\ （错误信息会列出有效的取值）或没有 front matter 的笔记也会。只统计实际 ``resources/`` 目录下的普通 Markdown 文件，忽略符号链接和特殊文件。"
 
 #: ../../learn/jit-harness.rst:373
 msgid "Validate a proposed optimization against representative tasks and account for the cost of creating and testing it. Guidance encourages this behavior; it does not guarantee that a model will learn, or that a saved path is globally optimal."
@@ -337,12 +337,12 @@ msgid "Resume a session"
 msgstr "恢复会话"
 
 #: ../../learn/jit-harness.rst:380
-msgid "The files are the saved state. The harness keeps nothing else: there is no snapshot to write, and module globals, profiles, and recent errors are not saved. When a session's first request finds exactly one repository in its directory, the extension adopts it, loads it, and tells the model its name and path in the guidance, so a resumed session has its tools without asking. A repository that fails to load is still adopted, so ``repo_load`` can show the model the error. Several candidate directories are not guessed between."
-msgstr "文件就是保存下来的状态。harness 不保留其他任何东西：没有快照可写，模块全局变量、性能分析和近期错误都不会被保存。当某个会话的首次请求在它的目录里恰好找到一个仓库时，扩展会接管并加载它，并在 guidelines 中告诉模型它的名称和路径，因此恢复的会话无需询问就拥有自己的工具。加载失败的仓库同样会被接管，这样 ``repo_load`` 就能把错误展示给模型。如果有多个候选目录，则不会去猜测选哪一个。"
+msgid "The files are the saved state. The harness keeps nothing else: there is no snapshot to write, and module globals, profiles, and recent errors are not saved. When a session's first request finds exactly one repository in its directory, the extension adopts it, loads it, and tells the model its name and path in the guidance, so a resumed session has its tools without asking. A repository that fails to load is still adopted, and the extension logs the error. Several candidate directories are not guessed between."
+msgstr "文件就是保存下来的状态。harness 不保留其他任何东西：没有快照可写，模块全局变量、性能分析和近期错误都不会被保存。当某个会话的首次请求在它的目录里恰好找到一个仓库时，扩展会接管并加载它，并在 guidelines 中告诉模型它的名称和路径，因此恢复的会话无需询问就拥有自己的工具。加载失败的仓库同样会被接管，扩展会记录错误日志。如果有多个候选目录，则不会去猜测选哪一个。"
 
 #: ../../learn/jit-harness.rst:388
-msgid "Release an idle session with ``jit.forget_session(session_id)``. It removes the repository's modules and import hook from the interpreter and keeps the files."
-msgstr "用 ``jit.forget_session(session_id)`` 释放空闲的会话。它会把仓库的模块和导入钩子从解释器中移除，并保留文件。"
+msgid "Release an idle session with ``jit.forget_session(session_id)``. It removes the repository's modules and import hook from the interpreter and keeps the files. Use :attr:`~zett_agent.jit_harness.runtime.JITHarness.busy` to check whether a request is bound or a repository load is still running after cancellation."
+msgstr "用 ``jit.forget_session(session_id)`` 释放空闲的会话。它会把仓库的模块和导入钩子从解释器中移除，并保留文件。用 :attr:`~zett_agent.jit_harness.runtime.JITHarness.busy` 检查是否仍绑定了请求，或取消后仓库是否仍在加载。"
 
 #: ../../learn/jit-harness.rst:391
 msgid "``harness.close()`` does the same for a standalone harness. Back up, move, or delete a repository like any directory; deleting the session directory forgets what the model learned."

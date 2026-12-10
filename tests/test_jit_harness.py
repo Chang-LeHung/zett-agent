@@ -134,11 +134,8 @@ def test_repository_tool_docstrings_preserve_guidelines_and_serial_execution(tmp
             "Reuse existing capabilities; create tools only for missing functionality or worthwhile workflow savings.",
             "Keep every reusable tool and note in this one repository.",
         ),
-        "repo_load": (
-            "Call after every edit; a failed load keeps the previous version and names the file and line, or the declaration it rejects.",
-            "Call it first in a resumed session to see which tools and notes already exist.",
-        ),
-        "repo_unload": ("Unload when the tools are no longer needed; repo_load restores them.",),
+        "repo_load": ("Call after writing or editing repository files.",),
+        "repo_unload": ("Unload when the tools are no longer needed.",),
         "profile_tools": (
             "Read it before building or changing a tool, and when deciding what to unload or delete.",
             "A low success rate or a repeated error means fix the tool; calls of 0 means it may not be needed.",
@@ -822,9 +819,12 @@ async def test_forget_active_session_and_policy_filtered_guidance(tmp_path):
         if isinstance(message, SystemMessage) and message.attributes.get("jit_harness:guidance")
     )
     assert "## add" not in guidance.content
+    without_loader = replace(request, tools=tuple(tool for tool in request.tools if tool.name != "repo_load"))
+    assert [event async for event in extension.on_model_request(ctx, without_loader, next_)]
+    assert "repo_load" not in "\n".join(item.content for item in recorded[-1].messages)
     filtered = replace(request, tools=())
     assert [event async for event in extension.on_model_request(ctx, filtered, next_)]
-    assert recorded[-1] is filtered
+    assert recorded[-1].messages == ()
     harness.detach(ctx)
     extension.forget_session("test")
 

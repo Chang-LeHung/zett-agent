@@ -279,4 +279,4 @@ async def test_management_guidance_and_metadata_follow_offered_names(tmp_path, n
         assert "Write a tool as a top-level" in instructions
         assert f"Your repository is `repo` at `{repo}`." in instructions
         assert "more note(s)" in instructions
-        assert ("complete, untruncated list" in instructions) is (name != "repo_load")
+        assert "call `repo_load` for" not in instructions

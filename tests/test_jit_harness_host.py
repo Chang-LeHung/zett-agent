@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -540,24 +541,52 @@ def test_a_host_rejects_a_broken_tool_description():
 
 
 async def test_the_agent_gives_up_on_a_child_that_stops_answering():
-    from zett_agent.jit_harness.host import _Pending
-
     host = SubprocessToolHost(call_timeout=0.05)
-    host._process = _SilentProcess()  # type: ignore[assignment]
-    host._send = lambda frame: _Pending(1)  # type: ignore[method-assign]
+    process = _SilentProcess()
+    host._process = process
     with pytest.raises(JITHostTimeout):
         await host.invoke("anything", {})
-    assert host._process is None
+    assert host._process is None and process.poll() is not None
+
+
+@pytest.mark.parametrize("timeout", [None, 300.0])
+async def test_cancelling_an_invoke_forgets_it_without_a_reply(timeout):
+    host = SubprocessToolHost(call_timeout=timeout)
+    process = _SilentProcess()
+    host._process = process
+    task = asyncio.create_task(host.invoke("anything", {}))
+    # Let invoke send its request and suspend; the fake child never replies.
+    await asyncio.sleep(0)
+    assert len(host._pending) == 1
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not host._pending
+    assert host._process is process and process.poll() is None
+
+
+async def test_a_closed_input_pipe_does_not_leave_a_pending_request():
+    host = SubprocessToolHost()
+    process = _SilentProcess()
+    host._process = process
+    process.stdin.close()
+
+    with pytest.raises(JITHostCrashed, match="before the request could be sent") as error:
+        await host.invoke("anything", {})
+
+    assert isinstance(error.value.__cause__, ValueError)
+    assert not host._pending
 
 
 def test_a_load_that_times_out_is_reported():
-    from zett_agent.jit_harness.host import _Pending
-
     host = SubprocessToolHost(load_timeout=0.05)
-    host._process = _SilentProcess()  # type: ignore[assignment]
-    host._send = lambda frame: _Pending(1)  # type: ignore[method-assign]
+    process = _SilentProcess()
+    host._process = process
     with pytest.raises(JITHostTimeout, match="import"):
-        host._request_sync({"op": "load"}, host.load_timeout)
+        host._request_sync(process, {"op": "load"}, host.load_timeout)
+    assert host._process is None and process.poll() is not None
 
 
 def test_calling_a_dead_host_says_to_load_it_again():
@@ -567,11 +596,117 @@ def test_calling_a_dead_host_says_to_load_it_again():
     host.close()  # stopping a host that never started is harmless
 
 
-def test_a_frame_the_parent_cannot_read_kills_the_child():
+@pytest.mark.parametrize(
+    "frame", [["not", "an", "object"], {"v": 99}, {"v": 1, "op": "surprise"}, {"v": 1, "op": "call"}]
+)
+def test_a_frame_the_parent_cannot_read_kills_only_its_child(frame):
     host = SubprocessToolHost()
-    for frame in (["not", "an", "object"], {"v": 99}, {"v": 1, "op": "surprise"}, {"v": 1, "op": "call"}):
-        host._kill = lambda reason: None  # type: ignore[method-assign]
-        host._on_frame(frame)
+    old, current = _SilentProcess(), _SilentProcess()
+    host._process = current
+    pending = host._send(current, {"op": "load"})
+
+    host._on_frame(old, frame)
+    assert host._process is current and current.poll() is None
+    assert not pending.future.done()
+
+    host._on_frame(current, frame)
+    assert host._process is None and current.poll() is not None
+    with pytest.raises(JITHostCrashed):
+        pending.future.result(timeout=0)
+
+
+def test_old_reader_cannot_reply_to_or_fail_a_new_request():
+    host = SubprocessToolHost()
+    old, current = _SilentProcess(), _SilentProcess()
+    host._process = old
+    previous = host._send(old, {"op": "invoke"})
+    host.close()
+    with pytest.raises(JITHostCrashed, match="stopped"):
+        previous.future.result(timeout=0)
+
+    host._process = current
+    pending = host._send(current, {"op": "load"})
+    old.stdout = BytesIO(f'{{"v":1,"reply_to":{pending.identifier},"ok":true,"value":1}}\n'.encode())
+    # Play the last buffered frame and EOF after the new child has a request pending.
+    host._read_frames(old)
+    assert not pending.future.done()
+    host._on_frame(current, {"v": 1, "reply_to": pending.identifier, "ok": True, "value": 2})
+    assert pending.future.result(timeout=0)["value"] == 2
+
+
+async def test_a_nested_reply_is_not_sent_to_the_replacement_child(monkeypatch):
+    host = SubprocessToolHost()
+    old, current = _SilentProcess(), _SilentProcess()
+    host._process = old
+    host._send(old, {"op": "invoke"}, loop=asyncio.get_running_loop())
+    started, release = asyncio.Event(), asyncio.Event()
+    replies = []
+
+    async def dispatch(name, arguments):
+        started.set()
+        await release.wait()
+        return 42
+
+    # Keep a handle to the real scheduled answer so the assertion runs after it finishes.
+    schedule = asyncio.run_coroutine_threadsafe
+
+    def capture(coroutine, loop):
+        future = schedule(coroutine, loop)
+        replies.append(future)
+        return future
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", capture)
+    host.bind_dispatch(dispatch)
+    host._on_frame(old, {"v": 1, "op": "call", "id": 1, "name": "add", "arguments": {}})
+    await asyncio.wait_for(started.wait(), timeout=5)
+    host.close()
+    host._process = current
+    release.set()
+    await asyncio.wrap_future(replies[0])
+    assert current.stdin.getvalue() == b""
+
+
+async def test_a_delayed_invoke_timeout_does_not_kill_the_replacement_child(monkeypatch):
+    host = SubprocessToolHost(call_timeout=1)
+    old, current = _SilentProcess(), _SilentProcess()
+    host._process = old
+
+    async def replace_before_handling_timeout(awaitable, timeout):
+        # The timeout has already won; deliver it after reload has installed its child.
+        awaitable.cancel()
+        host.close()
+        host._process = current
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", replace_before_handling_timeout)
+    with pytest.raises(JITHostTimeout):
+        await host.invoke("anything", {})
+    assert host._process is current and current.poll() is None
+
+
+def test_a_delayed_load_timeout_does_not_kill_the_replacement_child(monkeypatch):
+    from concurrent.futures import TimeoutError as FutureTimeout
+
+    host = SubprocessToolHost(load_timeout=1)
+    old, current = _SilentProcess(), _SilentProcess()
+    host._process = old
+    send = host._send
+
+    def send_with_delayed_timeout(process, frame):
+        pending = send(process, frame)
+
+        def replace_before_handling_timeout(timeout):
+            host.close()
+            host._process = current
+            raise FutureTimeout
+
+        monkeypatch.setattr(pending.future, "result", replace_before_handling_timeout)
+        return pending
+
+    monkeypatch.setattr(host, "_send", send_with_delayed_timeout)
+    with pytest.raises(JITHostTimeout, match="import"):
+        host._request_sync(old, {"op": "load"}, host.load_timeout)
+    assert host._process is current and current.poll() is None
 
 
 def test_an_in_process_host_is_never_asked_to_invoke():
@@ -595,14 +730,20 @@ class _SilentProcess:
     #: A process group that cannot exist, so the group kill falls back to ``kill``.
     pid = 2_000_000_000
 
-    def poll(self) -> None:
-        return None
+    def __init__(self) -> None:
+        self.stdin = BytesIO()
+        self.stdout = BytesIO()
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, *, timeout: float) -> int:
+        self.returncode = 0
+        return self.returncode
 
     def kill(self) -> None:
-        return None
-
-    stdin = None
-    stdout = None
+        self.returncode = -9
 
 
 # ------------------------------------------------------------------- end to end
@@ -843,6 +984,7 @@ async def test_a_reload_starts_a_new_child_and_forgets_the_old_state(tmp_path):
         (path / "tools.py").write_text(PID_TOOL)
         harness.load_repo()
         first_pid = await harness.call_tool("pid")
+        old_counter = harness._dynamic["counter"]
         assert [await harness.call_tool("counter") for _ in range(2)] == [1, 2]
 
         (path / "tools.py").write_text(PID_TOOL + "\n# a change, so the source differs\n")
@@ -850,6 +992,8 @@ async def test_a_reload_starts_a_new_child_and_forgets_the_old_state(tmp_path):
         second_pid = await harness.call_tool("pid")
 
         assert second_pid != first_pid, "a reload runs in a fresh interpreter"
+        with pytest.raises(JITHostCrashed, match="load the repository again"):
+            await old_counter({})
         assert await harness.call_tool("counter") == 1, "module state did not survive the reload"
     finally:
         harness.close()

@@ -140,6 +140,7 @@ async def test_streamable_http_configuration_sends_headers_to_a_real_mcp_server(
     # Loopback E2E traffic must not follow a developer's HTTP(S)_PROXY.
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setenv("ZETT_MCP_HTTP_TOKEN", "e2e-secret")
     expected_header = "Bearer e2e-secret"
     mcp_server = MCPServer("zett-agent-header-e2e")
 
@@ -167,7 +168,7 @@ async def test_streamable_http_configuration_sends_headers_to_a_real_mcp_server(
                         "protected": {
                             "type": "streamable-http",
                             "url": endpoint,
-                            "headers": {"Authorization": expected_header},
+                            "headers": {"Authorization": "Bearer ${env:ZETT_MCP_HTTP_TOKEN}"},
                         }
                     }
                 }
@@ -259,7 +260,8 @@ server.run()
     assert extension.servers == (McpStdioServer("local", sys.executable, (str(server_path),), None, str(tmp_path)),)
 
 
-async def test_explicit_stdio_configuration_passes_args_env_and_cwd_to_real_server(tmp_path):
+async def test_explicit_stdio_configuration_passes_args_env_and_cwd_to_real_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETT_MCP_PARENT_E2E", "configured-environment")
     working_directory = tmp_path / "workspace"
     working_directory.mkdir()
     server_path = tmp_path / "process_server.py"
@@ -294,7 +296,7 @@ server.run()
                         "type": "stdio",
                         "command": sys.executable,
                         "args": [str(server_path), "configured-argument"],
-                        "env": {"ZETT_MCP_E2E": "configured-environment"},
+                        "env": {"ZETT_MCP_E2E": "${env:ZETT_MCP_PARENT_E2E}"},
                         "cwd": str(working_directory),
                     }
                 }
@@ -950,6 +952,145 @@ def test_mcp_configuration_loads_explicit_and_inferred_stdio_servers(tmp_path):
         McpStdioServer("implicit", "uvx", ("implicit-server",)),
         McpStdioServer("explicit", "python", ("server.py", "--quiet"), {"TOKEN": "secret"}, "/tmp/project"),
     )
+
+
+def test_mcp_configuration_expands_environment_once_in_supported_fields(monkeypatch):
+    monkeypatch.setenv("MCP_TEST_ROOT", "/path with spaces")
+    monkeypatch.setenv("MCP_TEST_HOST", "example.test")
+    monkeypatch.setenv("MCP_TEST_TOKEN", 'a"b\\c${env:MCP_TEST_UNSET}')
+    monkeypatch.setenv("MCP_TEST_EMPTY", "")
+    monkeypatch.delenv("MCP_TEST_UNSET", raising=False)
+    configuration = McpConfiguration.from_mapping(
+        {
+            "servers": {
+                "remote": {
+                    "type": "http",
+                    "url": "https://${env:MCP_TEST_HOST}/mcp",
+                    "headers": {"Authorization": "Bearer ${env:MCP_TEST_TOKEN}", "X-Tenant": "literal"},
+                },
+                "local": {
+                    "command": "${env:MCP_TEST_ROOT}/bin/python",
+                    "cwd": "${env:MCP_TEST_ROOT}",
+                    "args": ["${env:MCP_TEST_ROOT}/server.py", "$${env:MCP_TEST_UNSET}", "${workspaceFolder}"],
+                    "env": {"TOKEN": "${env:MCP_TEST_TOKEN}", "EMPTY": "${env:MCP_TEST_EMPTY}"},
+                },
+            }
+        }
+    )
+
+    token = 'a"b\\c${env:MCP_TEST_UNSET}'
+    assert configuration.servers == (
+        McpHttpServer(
+            "remote", "https://example.test/mcp", {"Authorization": f"Bearer {token}", "X-Tenant": "literal"}
+        ),
+        McpStdioServer(
+            "local",
+            "/path with spaces/bin/python",
+            ("/path with spaces/server.py", "${env:MCP_TEST_UNSET}", "${workspaceFolder}"),
+            {"TOKEN": token, "EMPTY": ""},
+            "/path with spaces",
+        ),
+    )
+    assert token not in repr(configuration)
+
+
+@pytest.mark.parametrize("literal", ["${env:MISSING}", "${ENV:X}", "${env:}"])
+def test_mcp_configuration_escapes_environment_references(literal):
+    configuration = McpConfiguration.from_mapping(
+        {"servers": {"local": {"command": "python", "args": [f"${literal}"]}}}
+    )
+    assert configuration.servers == (McpStdioServer("local", "python", (literal,)),)
+
+
+def test_unset_mcp_environment_variable_uses_config_strictness(monkeypatch, caplog):
+    monkeypatch.delenv("MCP_TEST_UNSET", raising=False)
+    monkeypatch.setenv("MCP_TEST_TOKEN", "resolved-mcp-secret")
+    payload = {
+        "servers": {
+            "remote": {
+                "type": "http",
+                "url": "https://example.test/mcp",
+                "headers": {"Authorization": "Bearer ${env:MCP_TEST_TOKEN}${env:MCP_TEST_UNSET}"},
+            },
+            "local": {"command": "python"},
+        }
+    }
+    message = "MCP server 'remote' field 'headers.Authorization' references unset environment variable 'MCP_TEST_UNSET'"
+
+    with pytest.raises(ValueError, match=message) as error:
+        McpConfiguration.from_mapping(payload)
+    assert str(error.value) == message
+
+    configuration = McpConfiguration.from_mapping(payload, strict=False)
+    assert configuration.servers == (McpStdioServer("local", "python"),)
+    assert configuration.skipped == {"remote": message}
+    assert message in caplog.text
+    assert "resolved-mcp-secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [
+        ({"command": "${env:MCP_TEST_VALUE}"}, "command cannot be empty"),
+        ({"type": "http", "url": "${env:MCP_TEST_VALUE}"}, "URL cannot be empty"),
+        ({"command": "python", "args": ["${ENV:MCP_TEST_VALUE}"]}, "'args' has a malformed environment reference"),
+        (
+            {"command": "python", "cwd": "${env:MCP_TEST_VALUE:-fallback}"},
+            "'cwd' has a malformed environment reference",
+        ),
+        (
+            {"type": "http", "url": "https://example.test", "headers": {"X-Token": "${env:MCP_TEST_CONTROL}"}},
+            "header 'X-Token' contains an invalid control character",
+        ),
+    ],
+)
+def test_mcp_configuration_rejects_invalid_expansions(monkeypatch, entry, message):
+    monkeypatch.setenv("MCP_TEST_VALUE", "")
+    monkeypatch.setenv("MCP_TEST_CONTROL", "private\r\n")
+    with pytest.raises(ValueError, match=f"server 'local'.*{message}") as error:
+        McpConfiguration.from_mapping({"servers": {"local": entry}})
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "headers", "message"),
+    [
+        ("https://example.test/\n", {}, "URL contains an invalid control character"),
+        ("https://example.test/mcp ", {}, "URL must not have surrounding whitespace"),
+        ("https://example.test", {"Bad Name": "token"}, "has invalid HTTP header name 'Bad Name'"),
+        ("https://example.test", {"A": "token\t"}, "header 'A' contains an invalid control character"),
+        ("https://example.test", {"A": "Zhāng"}, "header 'A' must be ASCII without surrounding spaces"),
+        ("https://example.test", {"A": " token"}, "header 'A' must be ASCII without surrounding spaces"),
+    ],
+)
+def test_mcp_http_server_rejects_invalid_transport_values(url, headers, message):
+    with pytest.raises(ValueError, match=f"MCP server 'local' {message}"):
+        McpHttpServer("local", url, headers)
+
+
+def test_mcp_stdio_server_names_server_when_command_is_empty():
+    with pytest.raises(ValueError, match="MCP server 'local' command cannot be empty"):
+        McpStdioServer("local", " ")
+
+
+async def test_mcp_extension_captures_environment_on_each_file_load(tmp_path, monkeypatch):
+    config_path = tmp_path / "mcp.json"
+    payload = '{"servers": {"local": {"command": "${env:MCP_TEST_COMMAND}"}}}'
+    config_path.write_text(payload, encoding="utf-8")
+    monkeypatch.setenv("MCP_TEST_COMMAND", "first")
+
+    factory = ClientFactory({"local": FakeClient({None: ListToolsResult(tools=[])})})
+    extension = McpExtension(config_path=config_path, client_factory=factory)
+    monkeypatch.setenv("MCP_TEST_COMMAND", "second")
+    context = AgentRunContext(AgentRunConfig("mcp-env-reload"), AgentState(), {})
+    try:
+        await extension.on_tool(context)
+        assert extension.servers == (McpStdioServer("local", "first"),)
+        config_path.write_text(payload + "\n", encoding="utf-8")
+        await extension.on_tool(context)
+        assert extension.servers == (McpStdioServer("local", "second"),)
+    finally:
+        await extension.on_success(context, AssistantMessage(content="done"))
 
 
 def test_mcp_extension_without_arguments_allows_a_missing_default_configuration(monkeypatch, tmp_path):

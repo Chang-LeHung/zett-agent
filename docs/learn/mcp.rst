@@ -77,11 +77,13 @@ Use a configuration file
      "mcpServers": {
        "catalog": {
          "type": "streamable-http",
-         "url": "https://your-server.example/mcp"
+         "url": "https://your-server.example/mcp",
+         "headers": {"Authorization": "Bearer ${env:CATALOG_TOKEN}"}
        },
        "local": {
          "command": "python",
-         "args": ["/absolute/path/to/server.py"]
+         "args": ["/absolute/path/to/server.py"],
+         "env": {"API_KEY": "${env:LOCAL_API_KEY}"}
        }
      }
    }
@@ -90,9 +92,21 @@ Load it with ``McpExtension(config_path="mcp.json")``. Both ``servers`` and
 ``mcpServers`` are accepted root keys, but a file must use only one. HTTP
 entries can include ``headers``; stdio entries can include ``env`` and ``cwd``.
 Paths and commands in the file are your responsibility; do not assume they
-resolve relative to the configuration file. There is no automatic ``${VAR}``
-interpolation for secrets; construct server definitions in Python when values
-come from environment variables.
+resolve relative to the configuration file.
+
+Export ``CATALOG_TOKEN`` and ``LOCAL_API_KEY`` before starting your application.
+When it reads the file, the loader substitutes ``${env:VAR}`` with the current
+process environment value without trimming, invoking a shell, or reading a
+``.env`` file. Changing the process environment alone does not reload the file.
+References work in HTTP ``url`` and ``headers`` values, and in stdio ``command``,
+each ``args`` item, ``env`` values, and ``cwd``. Variable names match
+``[A-Za-z_][A-Za-z0-9_]*``. Use ``$${env:VAR}`` for a literal reference; bare
+``${VAR}`` stays unchanged. A malformed environment reference, an unset variable,
+or a control character in an HTTP URL or header makes the server entry invalid
+under the strictness rules below. URLs must not have surrounding whitespace.
+Header values must be ASCII without surrounding spaces. Use only trusted files.
+Put credentials in ``headers`` or ``env``, not in command-line arguments or URLs,
+which may appear in logs.
 
 ``McpExtension()`` looks for ``~/.zett/mcp.json``. Supplying an explicit
 ``servers`` list avoids that implicit lookup. A custom ``config_path`` and a

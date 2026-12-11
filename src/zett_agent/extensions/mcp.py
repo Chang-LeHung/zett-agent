@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
@@ -34,6 +35,9 @@ _CLOSE_TIMEOUT = 5.0
 _HTTP_TIMEOUT = 30.0
 _HTTP_SSE_READ_TIMEOUT = 300.0
 _UNSAFE_TOOL_CHARACTERS = re.compile(r"[^A-Za-z0-9_-]")
+_ENV_REFERENCE = re.compile(r"\$(?P<escape>\$?)\{(?:env:(?P<name>[A-Za-z_][A-Za-z0-9_]*)\}|(?i:env):)")
+_HTTP_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_HTTP_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _UNREAD = object()
 
 logger = logging.getLogger(__name__)
@@ -45,8 +49,8 @@ class McpHttpServer:
 
     Attributes:
         name: Unique server namespace used when registering its tools.
-        url: Non-empty Streamable HTTP endpoint; credentials/routing are the
-            application's responsibility.
+        url: Non-empty Streamable HTTP endpoint. URLs can appear in connection
+            errors and server access logs; use ``headers`` for credentials.
         headers: HTTP headers sent during handshake, tool calls, streaming,
             and session termination. The mapping is excluded from ``repr`` so
             authorization values are not accidentally written to logs.
@@ -59,12 +63,22 @@ class McpHttpServer:
     def __post_init__(self) -> None:
         _validate_server_name(self.name)
         if not self.url.strip():
-            raise ValueError("MCP server URL cannot be empty")
+            raise ValueError(f"MCP server {self.name!r} URL cannot be empty")
+        if _HTTP_CONTROL.search(self.url):
+            raise ValueError(f"MCP server {self.name!r} URL contains an invalid control character")
+        if self.url != self.url.strip():
+            raise ValueError(f"MCP server {self.name!r} URL must not have surrounding whitespace")
         for key, value in self.headers.items():
             if not isinstance(key, str) or not key.strip():
                 raise ValueError("MCP HTTP header names must be non-empty strings")
+            if not _HTTP_HEADER_NAME.fullmatch(key):
+                raise ValueError(f"MCP server {self.name!r} has invalid HTTP header name {key!r}")
             if not isinstance(value, str):
                 raise ValueError(f"MCP HTTP header {key!r} must have a string value")
+            if _HTTP_CONTROL.search(value):
+                raise ValueError(f"MCP server {self.name!r} header {key!r} contains an invalid control character")
+            if not value.isascii() or value != value.strip(" "):
+                raise ValueError(f"MCP server {self.name!r} header {key!r} must be ASCII without surrounding spaces")
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +89,8 @@ class McpStdioServer:
         name: Unique server namespace used when registering its tools.
         command: Executable used to start the server.
         args: Command arguments passed without shell-string interpolation.
-        env: Optional environment mapping supplied to the MCP process adapter.
+        env: Optional environment mapping supplied to the MCP process adapter;
+            excluded from ``repr`` to avoid exposing credentials.
         cwd: Optional working directory for the server process.
 
     Warning:
@@ -85,13 +100,13 @@ class McpStdioServer:
     name: str
     command: str
     args: tuple[str, ...] = ()
-    env: Mapping[str, str] | None = None
+    env: Mapping[str, str] | None = field(default=None, repr=False)
     cwd: str | Path | None = None
 
     def __post_init__(self) -> None:
         _validate_server_name(self.name)
         if not self.command.strip():
-            raise ValueError("MCP server command cannot be empty")
+            raise ValueError(f"MCP server {self.name!r} command cannot be empty")
 
 
 McpServer = TypeAliasType("McpServer", McpHttpServer | McpStdioServer)
@@ -147,7 +162,11 @@ class McpConfiguration:
     ) -> McpConfiguration:
         """Parse a server mapping under one of the configured root keys.
 
-        ``strict`` has the meaning described in :meth:`from_file`.
+        ``strict`` has the meaning described in :meth:`from_file`. String
+        values in HTTP ``url`` and ``headers``, and stdio ``command``, ``args``,
+        ``env`` and ``cwd``, can reference the process environment with
+        ``${env:VAR}``. Values are captured at parse time. An unset variable
+        invalidates its server; bare ``${VAR}`` is left unchanged.
         """
         if not isinstance(payload, dict):
             raise ValueError("MCP configuration root must be a JSON object")
@@ -207,7 +226,14 @@ class McpConfiguration:
         headers = entry.get("headers", {})
         if not isinstance(headers, dict):
             raise ValueError(f"MCP server {name!r} headers must be a JSON object")
-        return McpHttpServer(name=name, url=url, headers=headers)
+        return McpHttpServer(
+            name=name,
+            url=_expand_environment(url, name, "url"),
+            headers={
+                key: _expand_environment(value, name, f"headers.{key}") if isinstance(value, str) else value
+                for key, value in headers.items()
+            },
+        )
 
     @staticmethod
     def _parse_stdio_server(name: str, entry: dict[str, object]) -> McpStdioServer:
@@ -229,11 +255,30 @@ class McpConfiguration:
             raise ValueError(f"MCP stdio server {name!r} cwd must be a string")
         return McpStdioServer(
             name=name,
-            command=command,
-            args=tuple(raw_args),
-            env=raw_env,
-            cwd=cwd,
+            command=_expand_environment(command, name, "command"),
+            args=tuple(_expand_environment(arg, name, "args") for arg in raw_args),
+            env={key: _expand_environment(value, name, "env") for key, value in raw_env.items()}
+            if raw_env is not None
+            else None,
+            cwd=_expand_environment(cwd, name, "cwd") if cwd is not None else None,
         )
+
+
+def _expand_environment(value: str, server: str, field_name: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        if match["escape"]:
+            return match[0][1:]  # A second dollar sign makes the reference literal.
+        variable = match["name"]
+        if variable is None:
+            raise ValueError(f"MCP server {server!r} field {field_name!r} has a malformed environment reference")
+        resolved = os.environ.get(variable)
+        if resolved is None:
+            raise ValueError(
+                f"MCP server {server!r} field {field_name!r} references unset environment variable {variable!r}"
+            )
+        return resolved
+
+    return _ENV_REFERENCE.sub(replace, value)
 
 
 class McpClient(Protocol):

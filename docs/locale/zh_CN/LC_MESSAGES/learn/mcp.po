@@ -48,12 +48,16 @@ msgstr "使用配置文件"
 msgid "mcp.json"
 msgstr "mcp.json"
 
-#: ../../learn/mcp.rst:89
-#, python-brace-format
-msgid "Load it with ``McpExtension(config_path=\"mcp.json\")``. Both ``servers`` and ``mcpServers`` are accepted root keys, but a file must use only one. HTTP entries can include ``headers``; stdio entries can include ``env`` and ``cwd``. Paths and commands in the file are your responsibility; do not assume they resolve relative to the configuration file. There is no automatic ``${VAR}`` interpolation for secrets; construct server definitions in Python when values come from environment variables."
-msgstr "可以用\\ ``McpExtension(config_path=\"mcp.json\")``\\ 加载它。\\ ``servers``\\ 和\\ ``mcpServers``\\ 都是可接受的根键，但一个文件只能使用其中一个。HTTP 条目可以包含\\ ``headers``；stdio 条目可以包含\\ ``env``\\ 和\\ ``cwd``\\ 。文件中的路径和命令由你负责；不要假定它们相对于配置文件解析。密钥不会有自动的\\ ``${VAR}``\\ 替换；当取值来自环境变量时，请在 Python 中构造服务器定义。"
+#: ../../learn/mcp.rst:91
+msgid "Load it with ``McpExtension(config_path=\"mcp.json\")``. Both ``servers`` and ``mcpServers`` are accepted root keys, but a file must use only one. HTTP entries can include ``headers``; stdio entries can include ``env`` and ``cwd``. Paths and commands in the file are your responsibility; do not assume they resolve relative to the configuration file."
+msgstr "可以用\\ ``McpExtension(config_path=\"mcp.json\")``\\ 加载它。\\ ``servers``\\ 和\\ ``mcpServers``\\ 都是可接受的根键，但一个文件只能使用其中一个。HTTP 条目可以包含\\ ``headers``；stdio 条目可以包含\\ ``env``\\ 和\\ ``cwd``\\ 。文件中的路径和命令由你负责；不要假定它们相对于配置文件解析。"
 
 #: ../../learn/mcp.rst:97
+#, python-brace-format
+msgid "Export ``CATALOG_TOKEN`` and ``LOCAL_API_KEY`` before starting your application. When it reads the file, the loader substitutes ``${env:VAR}`` with the current process environment value without trimming, invoking a shell, or reading a ``.env`` file. Changing the process environment alone does not reload the file. References work in HTTP ``url`` and ``headers`` values, and in stdio ``command``, each ``args`` item, ``env`` values, and ``cwd``. Variable names match ``[A-Za-z_][A-Za-z0-9_]*``. Use ``$${env:VAR}`` for a literal reference; bare ``${VAR}`` stays unchanged. A malformed environment reference, an unset variable, or a control character in an HTTP URL or header makes the server entry invalid under the strictness rules below. URLs must not have surrounding whitespace. Header values must be ASCII without surrounding spaces. Use only trusted files. Put credentials in ``headers`` or ``env``, not in command-line arguments or URLs, which may appear in logs."
+msgstr "在启动应用前，先导出\\ ``CATALOG_TOKEN``\\ 和\\ ``LOCAL_API_KEY``\\ 。读取文件时，加载器会用当前进程环境中的值替换\\ ``${env:VAR}``，不裁剪内容，不运行 shell，也不读取\\ ``.env``\\ 文件。仅修改进程环境不会触发文件重新加载。引用可用于 HTTP 的\\ ``url``\\ 和\\ ``headers``\\ 的值，以及 stdio 的\\ ``command``、\\ ``args``\\ 中的各项、\\ ``env``\\ 的值和\\ ``cwd``\\ 。变量名匹配\\ ``[A-Za-z_][A-Za-z0-9_]*``\\ 。用\\ ``$${env:VAR}``\\ 可保留引用原文；没有前缀的\\ ``${VAR}``\\ 保持不变。环境变量引用格式错误、变量未设置，或 HTTP URL 或标头中出现换行等控制字符时，对应的服务器条目无效，如何处理见下文的严格模式说明。URL 首尾不能有空白字符。标头值必须是 ASCII，且首尾不能有空格。只使用受信任的配置文件。把凭据放在\\ ``headers``\\ 或\\ ``env``\\ 中，不要放在可能出现在日志里的命令行参数或 URL 中。"
+
+#: ../../learn/mcp.rst:109
 msgid "``McpExtension()`` looks for ``~/.zett/mcp.json``. Supplying an explicit ``servers`` list avoids that implicit lookup. A custom ``config_path`` and a server list can be combined; duplicate server names are rejected. A missing configuration file loads no servers, while malformed configuration raises an error when the extension is constructed."
 msgstr "``McpExtension()``\\ 会查找\\ ``~/.zett/mcp.json``\\ 。传入显式的\\ ``servers``\\ 列表可以避免这种隐式查找。自定义的\\ ``config_path``\\ 可以和服务器列表一起使用；重复的服务器名称会被拒绝。配置文件不存在时不会加载任何服务器，而配置格式错误时会在构造扩展时抛出错误。"
 

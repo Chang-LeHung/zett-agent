@@ -23,6 +23,7 @@ from ..tools.base import (
     ToolResult,
     _bind_tool_call,
     _reset_tool_call,
+    _tool_error_text,
     current_tool_call_id,
 )
 from ..tools.invocation import invoke_tool
@@ -1181,7 +1182,7 @@ class JITHarness(HarnessCalls):
                 content = self._result_content(registered, output)
             except Exception as failure:
                 error = failure
-                content = str(failure)
+                content = _tool_error_text(failure)
                 output = None
             # Hooks may mutate multimodal content in place. Compare against an
             # independent value, not the list shared with the ToolMessage.

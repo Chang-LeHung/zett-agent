@@ -77,8 +77,20 @@ msgid "Every parameter needs a type annotation. Named positional-or-keyword and 
 msgstr "每个参数都需要类型注解。支持具名的位置或关键字参数以及仅限关键字的参数；不支持仅限位置的参数、``*args`` 和 ``**kwargs``\\ 。默认值可以让参数变为可选，而 Pydantic 支持的类型（例如 ``Literal``、列表和嵌套模型）可以表达各种约束。"
 
 #: ../../learn/tools.rst:98
-msgid "Validation rejects unknown fields and invalid inputs before the function runs, but it follows Pydantic's normal coercion rules rather than guaranteeing strict JSON types. Add explicit constraints or checks when conversions are unsafe. Names must be unique across both static and extension-registered tools. Keep them stable because they are the model-facing API, not just implementation names."
-msgstr "校验会在函数运行之前拒绝未知字段和无效输入，但它遵循 Pydantic 常规的强制转换规则，而不保证严格的 JSON 类型。当转换不安全时，请添加显式约束或检查。名称在静态工具和由扩展注册的工具之间必须唯一。请保持名称稳定，因为它们是对外暴露给模型的 API，而不只是实现层面的名称。"
+msgid "Validation rejects unknown fields and invalid inputs before the function runs, but it follows Pydantic's normal coercion rules rather than guaranteeing strict JSON types. Add explicit constraints or checks when conversions are unsafe."
+msgstr "校验会在函数运行之前拒绝未知字段和无效输入，但它遵循 Pydantic 常规的类型转换规则，不保证严格的 JSON 类型。当转换不安全时，请添加显式约束或检查。"
+
+#: ../../learn/tools.rst:117
+msgid "Use :func:`~zett_agent.tools.base.normalize_numeric_args` below ``@tool`` to opt one or more named, top-level integer parameters into normalization. Each selected field needs a lower and an upper bound. For example:"
+msgstr "在 ``@tool`` 下方使用 :func:`~zett_agent.tools.base.normalize_numeric_args`，可以为一个或多个指定的顶层整数参数启用归一化。每个选中的字段都需要定义上下界。例如："
+
+#: ../../learn/tools.rst:134
+msgid "Built-in ``int``, finite ``float``, and numeric ``str`` values are truncated toward zero and clamped to the nearest permitted bound without a notice in the tool result. Other types, including booleans, are rejected for these fields. Defaults and all unlisted fields keep their existing validation behavior, and the advertised schema does not change. Invocation middleware receives a shallow copy of the argument mapping with normalized values, so replacing a field does not change the Agent's tool lifecycle events or model history. Middleware can emit its own events with effective arguments."
+msgstr "内置的 ``int``、有限的 ``float`` 和数字 ``str`` 会向零截断，超出范围时取最近的边界值，工具结果不附加提示。这些字段不接受布尔值等其他类型。默认值和未列出的字段保持原有校验行为，对外公布的 schema 不变。调用中间件收到包含归一化值的参数映射浅拷贝，因此替换字段不会改写 Agent 的工具生命周期事件或模型历史。中间件可以自行发出包含实际生效参数的事件。"
+
+#: ../../learn/tools.rst:141
+msgid "Names must be unique across both static and extension-registered tools. Keep them stable because they are the model-facing API, not just implementation names."
+msgstr "工具名称在静态工具和由扩展注册的工具之间必须唯一。请保持名称稳定，因为它们是对模型公开的 API，而不只是实现层面的名称。"
 
 #: ../../learn/tools.rst:104
 msgid "Pydantic's ``title`` annotation never reaches the provider, because the property name is already the key the model fills in. Describe an argument in the docstring's ``Args:`` section, or with ``Field(description=...)``, which travels with the schema; when both are given, ``Args:`` overwrites the field description."
@@ -133,8 +145,8 @@ msgid "Handle tool failures safely"
 msgstr "安全地处理工具失败"
 
 #: ../../learn/tools.rst:152
-msgid "An ordinary exception from a handler or argument validation becomes an unsuccessful ``ToolMessage`` and a ``TOOL_FAILED`` event. The next model call sees ``str(exception)`` and may retry with better arguments or explain the failure. The original exception is available to callbacks and after-tool hooks. Cancellation and other ``BaseException`` subclasses are not converted into recoverable tool results."
-msgstr "处理函数抛出的普通异常，或者参数校验失败，都会变成一个失败的\\ ``ToolMessage``\\ 和一个\\ ``TOOL_FAILED``\\ 事件。下一次模型调用会看到\\ ``str(exception)``，并可能用更好的参数重试，或者解释失败原因。原始异常可以在回调和工具执行后的钩子中获取。取消操作以及其他\\ ``BaseException``\\ 子类不会被转换成可恢复的工具结果。"
+msgid "An ordinary exception from a handler or argument validation becomes an unsuccessful ``ToolMessage`` and a ``TOOL_FAILED`` event. The next model call sees a field-level summary for invalid tool arguments and ``str(exception)`` for other errors. The original exception is available to callbacks and after-tool hooks. Cancellation and other ``BaseException`` subclasses are not converted into recoverable tool results."
+msgstr "处理函数抛出的普通异常或参数校验失败，都会生成失败的\\ ``ToolMessage``\\ 和\\ ``TOOL_FAILED``\\ 事件。下一次模型调用会看到按字段整理的参数错误摘要；其他错误仍显示\\ ``str(exception)``\\ 。回调和工具执行后的钩子仍能获取原始异常。取消操作和其他\\ ``BaseException``\\ 子类不会被转换成可恢复的工具结果。"
 
 #: ../../learn/tools.rst:159
 msgid "A call whose arguments the provider could not decode, usually because the response was cut off, never reaches the handler. ``ToolCall.error`` holds the reason and the model receives it as a failed result, so it can retry."
@@ -162,8 +174,8 @@ msgid "Filesystem and shell tools"
 msgstr "文件系统工具与 shell 工具"
 
 #: ../../learn/tools.rst:208
-msgid "``FileSystemExtension(read_only=True)`` adds ``read_file``, ``view_image``, ``glob``, and ``grep``. Writable mode also adds ``write_file`` and ``edit``; ``CodingExtension`` adds ``bash``, whose ``timeout_seconds`` defaults to 60 and may not exceed 600."
-msgstr "``FileSystemExtension(read_only=True)`` 会添加 ``read_file``、``view_image``、``glob`` 和 ``grep``\\ 。可写模式还会添加 ``write_file`` 和 ``edit``；``CodingExtension`` 会添加 ``bash``，其 ``timeout_seconds`` 默认为 60，且不得超过 600。"
+msgid "``FileSystemExtension(read_only=True)`` adds ``read_file``, ``view_image``, ``glob``, and ``grep``. Writable mode also adds ``write_file`` and ``edit``; ``CodingExtension`` adds ``bash``, whose ``timeout_seconds`` defaults to 60 and is clamped to the range 1–600."
+msgstr "``FileSystemExtension(read_only=True)`` 会添加 ``read_file``、``view_image``、``glob`` 和 ``grep``\\ 。可写模式还会添加 ``write_file`` 和 ``edit``；``CodingExtension`` 会添加 ``bash``，其 ``timeout_seconds`` 默认为 60，超出 1–600 时取最近的边界值。"
 
 #: ../../learn/tools.rst:213
 msgid "``read_file`` returns a line range of UTF-8 text, each line prefixed with its 1-based number and a tab. ``offset`` names the first line and ``limit`` the most to return, 2,000 by default; a trailing hint says which offset continues the file, or points at the shell when a single line is longer than one result may carry. The line numbers are for reference and are not part of the file."

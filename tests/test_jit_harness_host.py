@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from zett_agent.agent import Agent, AgentRunConfig, AgentRunContext, AgentState
+from zett_agent.extensions.base import AgentExtension
 from zett_agent.jit_harness.extension import JITHarnessExtension
 from zett_agent.jit_harness.host import (
     HarnessCalls,
@@ -526,18 +527,45 @@ def test_a_host_rejects_a_broken_tool_description():
         {**spec, "parameters": []},
         {**spec, "guidelines": "text"},
         {**spec, "return_schema": "integer"},
+        {**spec, "numeric_argument_names": "left"},
+        {**spec, "numeric_argument_names": [1]},
+        {**spec, "numeric_argument_names": None},
     ):
         with pytest.raises(JITHostError):
             ToolSpec.from_json(broken)
-    # An older child does not send the key at all, and that must stay a working tool.
-    assert (
-        ToolSpec.from_json({key: value for key, value in spec.items() if key != "return_schema"}).return_schema is None
+    # Older children may omit optional metadata.
+    old = ToolSpec.from_json(
+        {key: value for key, value in spec.items() if key not in {"return_schema", "numeric_argument_names"}}
     )
+    assert old.return_schema is None
+    assert old.numeric_argument_names == ()
     with pytest.raises(JITHostError, match="parameters"):
         ToolSpec.from_json({key: value for key, value in spec.items() if key != "parameters"})
     with pytest.raises(JITHostError, match="guidelines"):
         ToolSpec.from_json({**spec, "guidelines": [1]})
     assert PROTOCOL_VERSION == 1 and _Pending(1).identifier == 1
+
+
+def test_failed_tool_build_stops_the_new_child(monkeypatch, tmp_path):
+    host = SubprocessToolHost()
+    process = _SilentProcess()
+
+    def start(directory):
+        host._process = process
+        return process
+
+    # `left` is a valid integer field but lacks the bounds required for normalization.
+    spec = {**ToolSpec.of(add).to_json(), "numeric_argument_names": ["left"]}
+    monkeypatch.setattr(host, "_start", start)
+    monkeypatch.setattr(host, "_request_sync", lambda *args: {"tools": [spec]})
+    try:
+        with pytest.raises(JITHostError, match="invalid numeric argument metadata"):
+            host.load(tmp_path, None, None)
+        assert host._process is None
+        assert host._repo_process is None
+        assert process.poll() is not None
+    finally:
+        host.close()
 
 
 async def test_the_agent_gives_up_on_a_child_that_stops_answering():
@@ -808,6 +836,62 @@ def pid() -> int:
     """Return the process that ran this."""
     return os.getpid()
 '''
+
+
+async def test_subprocess_tool_normalizes_arguments_before_parent_middleware(tmp_path):
+    root = tmp_path / "jit"
+    source = '''\
+from typing import Annotated
+from pydantic import Field
+from zett_agent.tools import normalize_numeric_args, tool
+
+@tool(guidelines="Return the bounded value.")
+@normalize_numeric_args("value")
+def bounded(value: Annotated[int, Field(ge=1, le=600)]) -> int:
+    """Return the input integer."""
+    return value
+
+@tool(guidelines="Call the base addition tool.")
+async def forward(text: str) -> int:
+    """Forward the text to a dependency."""
+    return await harness.call_tool("add", left=text, right=1)
+'''
+    seen = []
+
+    class CaptureArguments(AgentExtension):
+        async def on_tool_call(self, context, call, call_next):
+            if call.name == "bounded":
+                seen.append(call.arguments.get("value"))
+            return await call_next()
+
+    model = ScriptModel(
+        (ToolCall("c", "repo_create", {"repo": "kit"}),),
+        (ToolCall("w", "put", {"path": str(root / "numeric" / "kit" / "tools.py"), "content": source}),),
+        (ToolCall("l", "repo_load", {}),),
+        (ToolCall("valid", "bounded", {"value": "650.9"}),),
+        (ToolCall("invalid", "bounded", {"value": True}),),
+        (ToolCall("missing", "bounded", {}),),
+        (ToolCall("extra", "bounded", {"value": 2, "extra": "hidden"}),),
+        (ToolCall("nested", "forward", {"text": "not-an-int"}),),
+    )
+    jit = JITHarnessExtension(root, host_factory=SubprocessToolHost)
+    agent = await Agent.create(model, tools=[add, put], extensions=[jit, CaptureArguments()])
+    try:
+        await agent.run("go", config=AgentRunConfig("numeric"))
+        results = {
+            message.tool_call_id: message for message in agent.state.messages if isinstance(message, ToolMessage)
+        }
+        assert seen == [600, True, None, 2]
+        assert model.batches[3][0].arguments == {"value": "650.9"}
+        assert results["valid"].success and results["valid"].content == "600"
+        assert not results["invalid"].success
+        assert results["invalid"].content == "Invalid arguments for bounded: value: Input should be a valid integer"
+        assert results["missing"].content == "Invalid arguments for bounded: value: Field required"
+        assert results["extra"].content == "Invalid arguments for bounded: extra: Extra inputs are not permitted"
+        assert results["nested"].content.startswith("Invalid arguments for add: left:")
+        assert "not-an-int" not in results["nested"].content
+    finally:
+        jit.forget_session("numeric")
 
 
 async def test_a_whole_agent_run_drives_the_child_process(tmp_path):

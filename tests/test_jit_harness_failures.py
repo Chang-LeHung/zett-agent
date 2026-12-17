@@ -7,20 +7,22 @@ import json
 import sys
 from pathlib import Path
 from textwrap import dedent
+from threading import Lock
 from types import ModuleType
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 from pydantic_core import PydanticSerializationError
 
 from jit_support import HEADER, put_tool, seed_repo, write_module
 from zett_agent.agent import Agent, AgentRunConfig, AgentRunContext, AgentState
+from zett_agent.extensions.base import AgentExtension
 from zett_agent.jit_harness import JITHarness, JITHarnessExtension
 from zett_agent.jit_harness.enums import ToolCallStatus
 from zett_agent.messages import AssistantMessage, ToolCall, ToolMessage
 from zett_agent.model import ModelEvent, ModelResponse, RetryOptions
-from zett_agent.tools.base import tool
+from zett_agent.tools.base import normalize_numeric_args, tool
 
 
 def link_source(name: str, dependency: str | None = None) -> str:
@@ -357,12 +359,53 @@ async def test_nested_validation_failure_stops_the_dependency_before_its_body_ru
         '''),
         "forward",
     )
-    with pytest.raises(ValidationError):
-        await harness.call_tool("forward", value="not-an-int")
+    observed = []
+
+    class ObserveFailure(AgentExtension):
+        async def after_tool(self, context, call, result, error):
+            if call.name == "record":
+                observed.append((result.content, error))
+
+    ctx = AgentRunContext(AgentRunConfig("validate", request_id="request"), AgentState(), {}, (ObserveFailure(),))
+    harness.attach(ctx)
+    try:
+        with pytest.raises(ValidationError) as failure:
+            await ctx.tools["forward"]({"value": "not-an-int"})
+    finally:
+        harness.detach(ctx)
+    [(content, error)] = observed
+    assert content.startswith("Invalid arguments for record: value:")
+    assert "errors.pydantic.dev" not in content
+    assert error is failure.value
     assert ran == []
     assert statuses(harness, "record") == [ToolCallStatus.FAILED]
     assert harness.profile("record").calls[0].error_type == "ValidationError"
     assert statuses(harness, "forward") == [ToolCallStatus.FAILED]
+
+
+async def test_nested_normalization_preserves_unselected_python_objects(make_harness):
+    lock = Lock()
+
+    @tool(guidelines="Check that this is the original object.")
+    @normalize_numeric_args("value")
+    async def check(value: Annotated[int, Field(ge=1, le=10)], opaque: Any) -> bool:
+        """Check the normalized value and the unselected argument."""
+        return value == 10 and opaque is lock
+
+    harness = make_harness(tools=[check])
+
+    @tool(guidelines="Pass a Python object to another tool.")
+    async def forward() -> bool:
+        """Call the dependency with the lock."""
+        return await harness.call_tool("check", value="12.5", opaque=lock)
+
+    ctx = AgentRunContext(AgentRunConfig("normalize", request_id="request"), AgentState(), {}, ())
+    ctx.register_tool(forward)
+    harness.attach(ctx)
+    try:
+        assert await ctx.tools["forward"]({}) is True
+    finally:
+        harness.detach(ctx)
 
 
 async def test_unserializable_nested_result_fails_the_caller_without_corrupting_state(make_harness):

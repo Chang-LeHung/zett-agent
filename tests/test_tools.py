@@ -1,4 +1,6 @@
 import json
+from decimal import Decimal
+from enum import IntEnum
 from typing import Annotated
 
 import pytest
@@ -9,6 +11,7 @@ from zett_agent.tools.base import (
     AgentTool,
     get_tool_guidelines,
     get_tool_snippet,
+    normalize_numeric_args,
     render_tool_guidance,
     render_tool_search_text,
     tool,
@@ -40,6 +43,62 @@ async def test_nested_models_are_validated_before_execution():
         await total({"order": {"items": [{"amount": -1}]}})
     with pytest.raises(ValidationError):
         await total({"order": {"items": []}, "unexpected": True})
+
+
+@pytest.mark.parametrize(
+    ("count", "wait", "expected"),
+    [("650", -30, (600, -9)), (" 8.9 ", -3.9, (8, -3)), ("1e10000", "2e1", (600, 9)), (1, 0, (1, 0))],
+)
+async def test_normalization_is_explicit_and_supports_multiple_arguments(count, wait, expected):
+    @tool(guidelines="Test only.")
+    @normalize_numeric_args("count", "wait")
+    def batch(count: Annotated[int, Field(ge=1, le=600)], wait: Annotated[int, Field(gt=-10, lt=10)], other: int = 42):
+        """Return the validated arguments."""
+        return count, wait, other
+
+    arguments = {"count": count, "wait": wait}
+    assert await batch(arguments) == (*expected, 42)
+    assert arguments == {"count": count, "wait": wait}
+    assert await batch({**arguments, "other": "42"}) == (*expected, 42)
+    with pytest.raises(ValidationError, match="other"):
+        await batch({**arguments, "other": 1.5})
+    assert batch.parameters["properties"]["count"]["maximum"] == 600
+    assert batch.parameters["properties"]["wait"]["exclusiveMinimum"] == -10
+
+
+class Count(IntEnum):
+    FIVE = 5
+
+
+@pytest.mark.parametrize("value", [True, "abc", "NaN", float("inf"), None, "10m", Decimal("5"), Count.FIVE, b"5"])
+async def test_normalized_fields_reject_invalid_values_and_keep_defaults(value):
+    @tool(guidelines="Test only.")
+    @normalize_numeric_args("count")
+    def batch(count: Annotated[int, Field(ge=1, le=10)] = 5):
+        """Return the validated count."""
+        return count
+
+    assert await batch({}) == 5
+    with pytest.raises(ValidationError, match="count"):
+        await batch({"count": value})
+
+
+@pytest.mark.parametrize("name", ["missing", "count", "text"])
+def test_normalizer_requires_a_named_bounded_integer(name):
+    with pytest.raises(ValueError, match="must be an integer parameter with valid bounds"):
+
+        @tool(guidelines="Test only.")
+        @normalize_numeric_args(name)
+        def batch(count: int, text: str):
+            """Return the arguments."""
+            return count, text
+
+
+def test_normalization_declaration_requires_names_and_correct_order():
+    with pytest.raises(ValueError, match="at least one parameter name"):
+        normalize_numeric_args()
+    with pytest.raises(TypeError, match="below @tool"):
+        normalize_numeric_args("order")(total)
 
 
 def test_nested_models_export_a_self_contained_schema():

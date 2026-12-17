@@ -5,7 +5,7 @@ import inspect
 import json
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, ParamSpec, Protocol, TypeVar, cast, get_type_hints, overload
 
@@ -66,6 +66,10 @@ class ToolExecutionMode(StrEnum):
     PARALLEL = "parallel"
 
 
+class _NumericNormalizer(Protocol):
+    def __call__(self, arguments: Mapping[str, Any], *, allow_invalid: bool = False) -> Mapping[str, Any]: ...
+
+
 @dataclass(slots=True)
 class AgentTool(SyncMethodsMixin):
     """A tool is a name, an input schema, and an async callable."""
@@ -107,6 +111,8 @@ class AgentTool(SyncMethodsMixin):
     #: it ends the tool's description, after its snippet and guidelines. It stays last
     #: among the fields so a caller that passes the others positionally keeps working.
     returns_description: str = ""
+    _numeric_argument_names: tuple[str, ...] = field(default=(), repr=False, compare=False, kw_only=True)
+    _normalize_arguments: _NumericNormalizer | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.description.strip():
@@ -355,6 +361,128 @@ def _build_input_schema(
     return inputs, tuple(fields), parameters, hints
 
 
+def normalize_numeric_args(
+    *names: str,
+) -> Callable[[Callable[_DecoratedParameters, _DecoratedResult]], Callable[_DecoratedParameters, _DecoratedResult]]:
+    """Opt selected top-level bounded integer arguments into normalization.
+
+    Place this below ``@tool``. Each named argument must have an integer type
+    with both a lower and an upper bound. Built-in ``int``, finite ``float``,
+    and numeric ``str`` values are truncated toward zero, then clamped to the
+    bounds. Other input types (including booleans) and invalid numbers are
+    rejected for these fields. The published schema is unchanged.
+
+    Examples:
+        Normalize two limits independently::
+
+            @tool(guidelines="Use to reserve a batch.")
+            @normalize_numeric_args("count", "wait")
+            def reserve(count: Annotated[int, Field(ge=1, le=100)], wait: Annotated[int, Field(ge=0, le=60)]) -> int:
+                \"\"\"Reserve a batch and return the count.\"\"\"
+                return count
+    """
+    if not names:
+        raise ValueError("normalize_numeric_args needs at least one parameter name")
+
+    def decorate(
+        function: Callable[_DecoratedParameters, _DecoratedResult],
+    ) -> Callable[_DecoratedParameters, _DecoratedResult]:
+        if isinstance(function, AgentTool):
+            raise TypeError("Place @normalize_numeric_args below @tool")
+        previous = getattr(function, "_zett_numeric_args", ())
+        vars(function)["_zett_numeric_args"] = tuple(dict.fromkeys((*previous, *names)))
+        return function
+
+    return decorate
+
+
+def _mark_tool_input_error(error: Exception, name: str) -> None:
+    vars(error).setdefault("_zett_tool_input", name)
+
+
+def _tool_input_error_text(error: Exception) -> str | None:
+    name = getattr(error, "_zett_tool_input", None)
+    if name is not None:
+        from pydantic import ValidationError
+
+        if isinstance(error, ValidationError):
+            details = []
+            for issue in error.errors(include_url=False, include_input=False):
+                path = ".".join(map(str, issue["loc"])) or "arguments"
+                details.append(f"{path}: {issue['msg']}")
+            return f"Invalid arguments for {name}: {'; '.join(details)}"
+    return None
+
+
+def _tool_error_text(error: Exception) -> str:
+    return _tool_input_error_text(error) or str(error)
+
+
+def _build_numeric_normalizer(
+    tool_name: str, names: tuple[str, ...], properties: Mapping[str, Any]
+) -> _NumericNormalizer | None:
+    if not names:
+        return None
+
+    from decimal import Decimal, InvalidOperation
+    from math import ceil, floor
+    from re import fullmatch
+
+    from pydantic import ValidationError
+
+    bounds: dict[str, tuple[int, int]] = {}
+    for name in names:
+        schema = properties.get(name)
+        if not isinstance(schema, Mapping) or schema.get("type") != "integer":
+            raise ValueError(f"normalize_numeric_args: {name!r} must be an integer parameter with valid bounds")
+        lower = [ceil(schema["minimum"])] if "minimum" in schema else []
+        upper = [floor(schema["maximum"])] if "maximum" in schema else []
+        if "exclusiveMinimum" in schema:
+            lower.append(floor(schema["exclusiveMinimum"]) + 1)
+        if "exclusiveMaximum" in schema:
+            upper.append(ceil(schema["exclusiveMaximum"]) - 1)
+        if not lower or not upper or max(lower) > min(upper):
+            raise ValueError(f"normalize_numeric_args: {name!r} must be an integer parameter with valid bounds")
+        bounds[name] = (max(lower), min(upper))
+
+    def normalize(arguments: Mapping[str, Any], *, allow_invalid: bool = False) -> Mapping[str, Any]:
+        updates: dict[str, int] = {}
+        for name, (lower, upper) in bounds.items():
+            if name not in arguments:
+                continue
+            value = arguments[name]
+            number: int | Decimal
+            try:
+                if type(value) is int:
+                    number = value
+                elif type(value) is float:
+                    number = Decimal(str(value))
+                elif type(value) is str:
+                    text = value.strip()
+                    if not fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text):
+                        raise InvalidOperation
+                    number = Decimal(text)
+                else:
+                    raise InvalidOperation
+                if isinstance(number, Decimal) and not number.is_finite():
+                    raise InvalidOperation
+            except InvalidOperation:
+                if allow_invalid:
+                    continue
+                error = ValidationError.from_exception_data(
+                    "ToolInput", [{"type": "int_type", "loc": (name,), "input": value}]
+                )
+                _mark_tool_input_error(error, tool_name)
+                raise error from None
+            # Clamp before converting to avoid materializing enormous integers from exponents.
+            normalized = int(max(lower, min(number, upper)))
+            if type(value) is not int or value != normalized:
+                updates[name] = normalized
+        return {**arguments, **updates} if updates else arguments
+
+    return normalize
+
+
 def _resolve_guidelines(documentation: _ToolDocumentation, configured: str | Sequence[str] | None) -> tuple[str, ...]:
     """Resolve explicit decorator guidance before docstring guidance."""
     match configured:
@@ -377,11 +505,19 @@ def _build_agent_tool(
     local_tool_search: bool,
 ) -> AgentTool:
     """Create an AgentTool from one function and decorator overrides."""
+    tool_name = name or function.__name__
     documentation = _parse_tool_docstring(function)
     inputs, field_names, parameters, hints = _build_input_schema(function, documentation)
+    numeric_argument_names = getattr(function, "_zett_numeric_args", ())
+    normalizer = _build_numeric_normalizer(tool_name, numeric_argument_names, parameters["properties"])
+    from pydantic import ValidationError
 
     async def invoke(**arguments: Any) -> Any:
-        parsed = inputs.model_validate(arguments)
+        try:
+            parsed = inputs.model_validate(normalizer(arguments) if normalizer is not None else arguments)
+        except ValidationError as error:
+            _mark_tool_input_error(error, tool_name)
+            raise
         values = {field: getattr(parsed, field) for field in field_names}
         if inspect.iscoroutinefunction(function):
             return await function(**values)
@@ -397,7 +533,7 @@ def _build_agent_tool(
     if not resolved_guidelines:
         raise ValueError("A tool needs at least one non-empty guideline")
     return AgentTool(
-        name=name or function.__name__,
+        name=tool_name,
         description=documentation.description,
         parameters=parameters,
         handler=invoke,
@@ -408,6 +544,8 @@ def _build_agent_tool(
         execution_mode=execution_mode,
         deferred=deferred,
         local_tool_search=local_tool_search,
+        _numeric_argument_names=numeric_argument_names,
+        _normalize_arguments=normalizer,
     )
 
 
@@ -573,8 +711,8 @@ def tool(
     Note:
         A normal exception raised by the decorated handler is caught by the
         Agent instead of ending the run. The Agent creates an unsuccessful
-        ``ToolMessage`` whose ``content`` is ``str(exception)``; that string is
-        what the next model request sees. The original exception object remains
+        ``ToolMessage`` whose ``content`` is a short field-level summary for
+        invalid arguments and ``str(exception)`` for other errors. The original exception object remains
         available separately on the ``TOOL_FAILED`` event and after-tool hooks.
         Cancellation and other ``BaseException`` subclasses are not converted.
 

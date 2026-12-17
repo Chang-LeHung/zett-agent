@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from .base import AgentTool, ToolResult
@@ -10,6 +14,21 @@ if TYPE_CHECKING:
     from ..agent import AgentRunContext
     from ..extensions.base import AgentExtension, ToolCallNext
     from ..messages import ToolCall
+
+
+_DISPATCH_GUARDS: ContextVar[tuple[tuple[ToolCall, Callable[[], None]], ...]] = ContextVar(
+    "zett_tool_dispatch_guards", default=()
+)
+
+
+@contextmanager
+def _guard_tool_dispatch(call: ToolCall, check: Callable[[], None]) -> Iterator[None]:
+    """Run a middleware check immediately before dispatching its exact call."""
+    token = _DISPATCH_GUARDS.set((*_DISPATCH_GUARDS.get(), (call, check)))
+    try:
+        yield
+    finally:
+        _DISPATCH_GUARDS.reset(token)
 
 
 async def invoke_tool(
@@ -24,7 +43,16 @@ async def invoke_tool(
     when base registrations are intentionally left unwrapped.
     """
 
+    if registered._normalize_arguments is not None:
+        # Normalize valid fields independently. Middleware can repair or reject invalid ones.
+        arguments = registered._normalize_arguments(call.arguments, allow_invalid=True)
+        # Isolate top-level edits without copying arbitrary Python argument values.
+        call = replace(call, arguments=dict(arguments))
+
     async def invoke_handler() -> ToolResult:
+        for guarded_call, check in _DISPATCH_GUARDS.get():
+            if guarded_call is call:
+                check()
         # Hooks/middleware can replace a registration before dispatch. Prefer
         # its current wrapper. If removed, keep the original invocation boundary:
         # harness wrappers report unloaded/policy-removed tools explicitly.

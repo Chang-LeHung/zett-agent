@@ -29,6 +29,7 @@ from zett_agent.model import (
     ModelResponse,
 )
 from zett_agent.tools.base import tool
+from zett_agent.tools.shell import bash as builtin_bash
 
 
 class ShellModel:
@@ -218,6 +219,72 @@ async def test_shell_approval_execute_and_remember() -> None:
     assert storage.allowed == {("printf approved", None)}
     result = next(message for message in model.requests[1].messages if isinstance(message, ToolMessage))
     assert result.success is True
+
+
+@pytest.mark.parametrize(
+    ("requested", "override", "effective", "approval_first"),
+    [
+        (None, None, 60, False),
+        ("650.9", None, 600, False),
+        (-10, None, 1, False),
+        (42, "650.9", 600, False),
+        ("invalid", "31.5", 31, False),
+        (42, "650.9", 600, True),
+    ],
+)
+async def test_shell_approval_uses_effective_timeout(
+    monkeypatch, requested, override, effective, approval_first
+) -> None:
+    class TimedShellModel(ShellModel):
+        async def stream(self, request):
+            async for event in super().stream(request):
+                if len(self.requests) == 1 and requested is not None:
+                    event.response.message.tool_calls[0].arguments["timeout_seconds"] = requested
+                yield event
+
+    class OverrideTimeout(AgentExtension):
+        async def on_tool_call(self, context, call, call_next):
+            if requested is not None:
+                assert call.arguments["timeout_seconds"] == (requested if override is not None else effective)
+            if override is not None:
+                call.arguments["timeout_seconds"] = override
+            return await call_next()
+
+    executed = []
+
+    async def run(command, timeout_seconds, directory):
+        executed.append(timeout_seconds)
+        return "approved"
+
+    monkeypatch.setattr("zett_agent.tools.shell.run_command", run)
+    model = TimedShellModel()
+    config = AgentRunConfig("effective-timeout")
+    extensions = [OverrideTimeout(), ShellApprovalExtension()]
+    if approval_first:
+        extensions.reverse()
+    agent = await Agent.create(model, config=config, tools=[builtin_bash], extensions=extensions)
+
+    async with timeout(2):
+        async for event in agent.stream("run"):
+            if event.name == SHELL_APPROVAL_EVENT_NAME:
+                assert event.payload["timeout_seconds"] == (requested if approval_first and override else effective)
+                assert executed == []
+                agent.emit_external_event(
+                    ExternalEvent(
+                        SHELL_APPROVAL_RESPONSE_EVENT_NAME, {"tool_call_id": "shell-1", "decision": "execute"}
+                    ),
+                    config=config,
+                )
+
+    if approval_first and override is not None:
+        assert executed == []
+        result = next(message for message in model.requests[1].messages if isinstance(message, ToolMessage))
+        assert not result.success
+        assert "changed after approval" in result.content
+    else:
+        assert executed == [effective]
+    message = next(message for message in model.requests[1].messages if isinstance(message, AssistantMessage))
+    assert message.tool_calls[0].arguments.get("timeout_seconds") == requested
 
 
 async def test_shell_approval_abort_becomes_failed_tool_result() -> None:

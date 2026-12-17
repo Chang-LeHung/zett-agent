@@ -3,6 +3,9 @@
 import asyncio
 from contextlib import aclosing
 from dataclasses import replace
+from typing import Annotated
+
+from pydantic import Field
 
 from zett_agent.agent import (
     Agent,
@@ -24,7 +27,7 @@ from zett_agent.model import (
     ModelResponse,
 )
 from zett_agent.sync import SyncAgent
-from zett_agent.tools.base import current_tool_call_id, tool
+from zett_agent.tools.base import current_tool_call_id, normalize_numeric_args, tool
 
 
 def test_agent_extension_owns_the_middleware_contract() -> None:
@@ -139,6 +142,39 @@ async def test_tool_middleware_wraps_handler_and_can_adjust_arguments_and_result
         "inner:after",
         "outer:after",
     ]
+
+
+async def test_tool_middleware_can_repair_one_field_without_losing_other_normalizations() -> None:
+    @tool(guidelines="Return the normalized limits.")
+    @normalize_numeric_args("count", "wait")
+    async def limits(count: Annotated[int, Field(ge=1, le=600)], wait: Annotated[int, Field(ge=0, le=60)]) -> str:
+        """Report both limits."""
+        return f"{count}:{wait}"
+
+    class Repair(AgentExtension):
+        async def on_tool_call(self, context, call, call_next):
+            assert call.arguments["count"] == 600
+            assert call.arguments["wait"] is True
+            call.arguments["wait"] = "4.5"
+            return await call_next()
+
+    original = ToolCall("limits-1", "limits", {"count": "650.9", "wait": True})
+
+    class Model:
+        async def stream(self, request):
+            if isinstance(request.messages[-1], ToolMessage):
+                assert request.messages[-1].content == "600:4"
+                assert request.messages[-1].success
+                message = AssistantMessage(content="done")
+            else:
+                message = AssistantMessage(tool_calls=(original,))
+            yield ModelEvent.completed(ModelResponse(message))
+
+    agent = await Agent.create(
+        Model(), config=AgentRunConfig("partial-normalization"), tools=[limits], extensions=[Repair()]
+    )
+    await agent.run("limits")
+    assert original.arguments == {"count": "650.9", "wait": True}
 
 
 async def test_tool_middleware_isolated_for_parallel_calls_and_converts_errors_to_results() -> None:

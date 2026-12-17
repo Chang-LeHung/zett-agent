@@ -113,6 +113,33 @@ types such as ``Literal``, lists, and nested models can express constraints.
 Validation rejects unknown fields and invalid inputs before the function runs,
 but it follows Pydantic's normal coercion rules rather than guaranteeing strict
 JSON types. Add explicit constraints or checks when conversions are unsafe.
+
+Use :func:`~zett_agent.tools.base.normalize_numeric_args` below ``@tool`` to
+opt one or more named, top-level integer parameters into normalization. Each
+selected field needs a lower and an upper bound. For example:
+
+.. code-block:: python
+
+   from typing import Annotated
+
+   from pydantic import Field
+   from zett_agent.tools import normalize_numeric_args, tool
+
+   @tool(guidelines="Use to preview a batch.")
+   @normalize_numeric_args("limit", "wait_seconds")
+   def preview(limit: Annotated[int, Field(ge=1, le=100)], wait_seconds: Annotated[int, Field(ge=0, le=60)]) -> str:
+       """Describe the batch limits."""
+       return f"Up to {limit} items within {wait_seconds} seconds."
+
+Built-in ``int``, finite ``float``, and numeric ``str`` values are truncated
+toward zero and clamped to the nearest permitted bound without a notice in
+the tool result. Other types, including booleans, are rejected for these fields.
+Defaults and all unlisted fields keep their existing validation behavior, and
+the advertised schema does not change. Invocation middleware receives a
+shallow copy of the argument mapping with normalized values, so replacing a
+field does not change the Agent's tool lifecycle events or model history.
+Middleware can emit its own events with effective arguments.
+
 Names must be unique across both static and extension-registered tools. Keep
 them stable because they are the model-facing API, not just implementation names.
 
@@ -166,8 +193,9 @@ Handle tool failures safely
 
 An ordinary exception from a handler or argument validation becomes an
 unsuccessful ``ToolMessage`` and a ``TOOL_FAILED`` event. The next model call
-sees ``str(exception)`` and may retry with better arguments or explain the
-failure. The original exception is available to callbacks and after-tool hooks.
+sees a field-level summary for invalid tool arguments and ``str(exception)``
+for other errors. The original exception is available to callbacks and
+after-tool hooks.
 Cancellation and other ``BaseException`` subclasses are not converted into
 recoverable tool results.
 
@@ -213,7 +241,7 @@ Filesystem and shell tools
 ``FileSystemExtension(read_only=True)`` adds ``read_file``, ``view_image``,
 ``glob``, and ``grep``. Writable mode also adds ``write_file`` and ``edit``;
 ``CodingExtension`` adds ``bash``, whose ``timeout_seconds`` defaults to 60 and
-may not exceed 600.
+is clamped to the range 1–600.
 
 ``read_file`` returns a line range of UTF-8 text, each line prefixed with its
 1-based number and a tab. ``offset`` names the first line and ``limit`` the most

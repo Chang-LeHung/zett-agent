@@ -770,8 +770,35 @@ async def test_tool_error_returns_to_model(call):
         event async for event in (await Agent.create(model, tools=[add], config=CONFIG)).stream("Do it", config=CONFIG)
     ]
     assert any(event.type == AgentEventType.TOOL_FAILED for event in events)
-    assert model.requests[1].messages[-1].success is False
+    result = model.requests[1].messages[-1]
+    assert result.success is False
+    if call.name == "add":
+        assert result.content.startswith("Invalid arguments for add: left:")
+        assert "errors.pydantic.dev" not in result.content
+        assert "input_value" not in result.content
+        failure = next(event for event in events if event.type == AgentEventType.TOOL_FAILED)
+        from pydantic import ValidationError
+
+        assert isinstance(failure.error, ValidationError)
+    else:
+        assert result.content == "Unknown tool: missing"
     assert events[-1].message.content == "Please clarify."
+
+
+async def test_nested_tool_argument_error_names_the_failing_tool_in_model_result():
+    @tool(guidelines="Forward text to the arithmetic tool.")
+    async def forward(text: str) -> int:
+        """Call the dependency with the supplied text."""
+        return await add({"left": text, "right": 1})
+
+    call = ToolCall("c1", "forward", {"text": "not-an-int"})
+    model = ScriptedModel(AssistantMessage(tool_calls=(call,)), AssistantMessage(content="Please clarify."))
+    agent = await Agent.create(model, tools=[forward], config=CONFIG)
+    await agent.run("Do it")
+
+    result = model.requests[1].messages[-1]
+    assert result.name == "forward" and not result.success
+    assert result.content.startswith("Invalid arguments for add: left:")
 
 
 async def test_after_tool_can_inspect_exception_and_modify_result_before_append():

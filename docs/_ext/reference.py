@@ -420,6 +420,7 @@ PUBLIC_API: dict[str, tuple[str, ...]] = {
         "ToolResult",
         "get_tool_guidelines",
         "get_tool_snippet",
+        "normalize_numeric_args",
         "render_tool_description",
         "render_tool_guidance",
         "render_tool_search_text",

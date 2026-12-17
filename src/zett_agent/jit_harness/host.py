@@ -64,7 +64,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from ..json_types import JsonValue
-from ..tools.base import AgentTool, ToolExecutionMode, ToolResult
+from ..tools.base import AgentTool, ToolExecutionMode, ToolResult, _build_numeric_normalizer, _tool_input_error_text
 from .repo import LoadedRepo, RepoScan, load_repo
 
 if TYPE_CHECKING:
@@ -79,6 +79,23 @@ MAX_FRAME_BYTES = 64 * 1024 * 1024
 
 class JITHostError(RuntimeError):
     """A repository host could not do what was asked of it."""
+
+
+class _RemoteToolInputError(JITHostError):
+    """A tool-argument summary received without its original local exception."""
+
+
+def _wire_tool_error(error: Exception) -> dict[str, JsonValue]:
+    """Keep argument summaries intact across both directions of the host bridge."""
+    summary = str(error) if isinstance(error, _RemoteToolInputError) else _tool_input_error_text(error)
+    if summary is not None:
+        return {"error": summary, "input_error": True}
+    return {"error": f"{type(error).__name__}: {error}"}
+
+
+def _read_wire_tool_error(frame: Mapping[str, JsonValue], fallback: str) -> JITHostError:
+    kind = _RemoteToolInputError if frame.get("input_error") is True else JITHostError
+    return kind(str(frame.get("error", fallback)))
 
 
 class JITHostCrashed(JITHostError):
@@ -135,6 +152,7 @@ class ToolSpec:
     execution_mode: ToolExecutionMode
     return_schema: dict[str, JsonValue] | None = None
     returns_description: str = ""
+    numeric_argument_names: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, tool: AgentTool) -> ToolSpec:
@@ -152,6 +170,7 @@ class ToolSpec:
                 else cast("dict[str, JsonValue]", json.loads(json.dumps(tool.return_schema)))
             ),
             returns_description=tool.returns_description,
+            numeric_argument_names=tool._numeric_argument_names,
         )
 
     def to_json(self) -> dict[str, JsonValue]:
@@ -165,6 +184,7 @@ class ToolSpec:
             "execution_mode": self.execution_mode.value,
             "return_schema": self.return_schema,
             "returns_description": self.returns_description,
+            "numeric_argument_names": list(self.numeric_argument_names),
         }
 
     @classmethod
@@ -193,6 +213,11 @@ class ToolSpec:
             raise JITHostError("The repository process sent a malformed tool description")
         if not isinstance(guidelines, list) or not all(isinstance(item, str) for item in guidelines):
             raise JITHostError("The repository process sent malformed tool guidelines")
+        numeric_argument_names = payload.get("numeric_argument_names", [])
+        if not isinstance(numeric_argument_names, list) or not all(
+            isinstance(item, str) for item in numeric_argument_names
+        ):
+            raise JITHostError("The repository process sent malformed numeric argument names")
         return cls(
             name,
             description,
@@ -202,13 +227,25 @@ class ToolSpec:
             ToolExecutionMode(execution_mode),
             return_schema,
             returns_description,
+            tuple(cast("list[str]", numeric_argument_names)),
         )
 
     def build(self, invoke: Callable[[dict[str, JsonValue]], Awaitable[ToolResult]]) -> AgentTool:
         """Rebuild the tool in the agent, with ``invoke`` as its handler."""
 
+        properties = self.parameters.get("properties")
+        try:
+            normalizer = _build_numeric_normalizer(
+                self.name, self.numeric_argument_names, properties if isinstance(properties, dict) else {}
+            )
+        except (TypeError, ValueError, OverflowError) as error:
+            raise JITHostError(
+                f"The repository process sent invalid numeric argument metadata for {self.name!r}"
+            ) from error
+
         async def handler(**arguments: ToolResult) -> ToolResult:
-            return await invoke(cast("dict[str, JsonValue]", arguments))
+            values = normalizer(arguments) if normalizer is not None else arguments
+            return await invoke(cast("dict[str, JsonValue]", values))
 
         return AgentTool(
             name=self.name,
@@ -222,6 +259,8 @@ class ToolSpec:
             if self.return_schema is None
             else cast("dict[str, JsonValue]", json.loads(json.dumps(self.return_schema))),
             returns_description=self.returns_description,
+            _numeric_argument_names=self.numeric_argument_names,
+            _normalize_arguments=normalizer,
         )
 
 
@@ -466,13 +505,11 @@ class SubprocessToolHost(JITToolHost):
         process = self._start(directory)
         try:
             reply = self._request_sync(process, {"op": "load", "directory": str(directory)}, self.load_timeout)
-            specs = self._specs_of(reply)
+            tools = {spec.name: spec.build(self._invoker(process, spec.name)) for spec in self._specs_of(reply)}
         except BaseException:
-            # A child that never imported anything must not outlive this call, or the next
-            # load would find a live process holding no repository.
+            # A child whose tool registry cannot be installed must not outlive this load.
             self._stop_if(process)
             raise
-        tools = {spec.name: spec.build(self._invoker(process, spec.name)) for spec in specs}
         with self._state_lock:
             if self._process is process:
                 self._repo_process = process
@@ -714,10 +751,9 @@ class SubprocessToolHost(JITToolHost):
             if frame.get("ok"):
                 pending.succeed(frame)
             else:
-                message = str(frame.get("error", "The repository tool failed"))
-                # A failed import is a repository the model must fix, which the harness
-                # reports as a ValueError carrying the file and line.
-                pending.fail(ValueError(message) if frame.get("kind") == "load" else JITHostError(message))
+                error = _read_wire_tool_error(frame, "The repository tool failed")
+                # Failed imports remain ValueErrors carrying the file and line.
+                pending.fail(ValueError(str(error)) if frame.get("kind") == "load" else error)
             return
         if frame.get("op") == "call":
             self._answer_call(process, frame)
@@ -757,7 +793,7 @@ class SubprocessToolHost(JITToolHost):
                     "v": PROTOCOL_VERSION,
                     "reply_to": identifier,
                     "ok": False,
-                    "error": f"{type(error).__name__}: {error}",
+                    **_wire_tool_error(error),
                 }
             if self._process is process and process.poll() is None:
                 try:

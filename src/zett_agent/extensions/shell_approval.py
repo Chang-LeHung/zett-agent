@@ -11,6 +11,7 @@ from ..agent import AgentRunContext
 from ..events import AgentEvent, AgentEventType
 from ..messages import ToolCall
 from ..tools.base import ToolResult
+from ..tools.invocation import _guard_tool_dispatch
 from .external import ExternalEventExtension
 
 SHELL_APPROVAL_TOOL_NAME = "bash"
@@ -140,9 +141,29 @@ class ShellApprovalExtension(ExternalEventExtension):
         """Approve one shell call, then execute it or raise a normal tool failure."""
         if not self.enabled or call.name != SHELL_APPROVAL_TOOL_NAME:
             return await call_next()
+        fields = ("command", "work_dir", "timeout_seconds")
+        approved = {name: call.arguments[name] for name in fields if name in call.arguments}
+        registered = context.tools.get(call.name)
+
+        def check_approval() -> None:
+            current = {name: call.arguments[name] for name in fields if name in call.arguments}
+            if (
+                current.keys() != approved.keys()
+                or any(
+                    type(value) is not type(approved[name]) or value != approved[name]
+                    for name, value in current.items()
+                )
+                or context.tools.get(call.name) is not registered
+            ):
+                raise ShellCommandAborted("Shell command or arguments changed after approval; submit a new call")
+
+        async def dispatch_approved() -> ToolResult:
+            with _guard_tool_dispatch(call, check_approval):
+                return await call_next()
+
         command = call.arguments.get("command")
         if not isinstance(command, str) or not command.strip():
-            return await call_next()
+            return await dispatch_approved()
         command = command.strip()
         work_dir = call.arguments.get("work_dir")
         if not isinstance(work_dir, str) or not work_dir.strip():
@@ -150,11 +171,21 @@ class ShellApprovalExtension(ExternalEventExtension):
         else:
             work_dir = work_dir.strip()
         if self.storage is not None and await self.storage.is_allowed(context.session_id, command, work_dir):
-            return await call_next()
+            return await dispatch_approved()
 
-        timeout_seconds = call.arguments.get("timeout_seconds", 30)
+        default_timeout = 30
+        if registered is not None:
+            default_timeout = (
+                registered.parameters.get("properties", {}).get("timeout_seconds", {}).get("default", default_timeout)
+            )
+        arguments = call.arguments
+        if registered is not None and registered._normalize_arguments is not None:
+            # An outer middleware may have changed the value since invocation began.
+            timeout_seconds = registered._normalize_arguments(arguments).get("timeout_seconds", default_timeout)
+        else:
+            timeout_seconds = arguments.get("timeout_seconds", default_timeout)
         if not isinstance(timeout_seconds, int):
-            timeout_seconds = 30
+            timeout_seconds = default_timeout if isinstance(default_timeout, int) else 30
         async with self._wait_for_external_event(context, call.id):
             await context.emit(
                 ShellApprovalRequestedEvent(
@@ -177,4 +208,4 @@ class ShellApprovalExtension(ExternalEventExtension):
             if self.storage is None:
                 raise ValueError("Shell approval storage is not configured")
             await self.storage.allow_command(command, work_dir)
-        return await call_next()
+        return await dispatch_approved()

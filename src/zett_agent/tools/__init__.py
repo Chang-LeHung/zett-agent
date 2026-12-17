@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from .._lazy import lazy_exports as _lazy_exports
 
 _MODULES = {
-    "base": ("AgentTool", "ToolExecutionMode", "ToolResult", "tool"),
+    "base": ("AgentTool", "ToolExecutionMode", "ToolResult", "normalize_numeric_args", "tool"),
     "files": ("edit", "glob", "grep", "read", "read_file", "write_file"),
     "images": ("view_image",),
     "shell": ("CommandFailed", "bash"),
@@ -26,6 +26,7 @@ if _TYPE_CHECKING:
     from .base import AgentTool as AgentTool
     from .base import ToolExecutionMode as ToolExecutionMode
     from .base import ToolResult as ToolResult
+    from .base import normalize_numeric_args as normalize_numeric_args
     from .base import tool as tool
     from .files import edit as edit
     from .files import glob as glob

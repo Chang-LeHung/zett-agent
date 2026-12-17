@@ -21,7 +21,16 @@ from typing import BinaryIO, NoReturn, cast
 
 from ..json_types import JsonValue
 from ..tools.base import ToolResult
-from .host import PROTOCOL_VERSION, HarnessCalls, JITHostError, ToolSpec, decode_value, encode_value
+from .host import (
+    PROTOCOL_VERSION,
+    HarnessCalls,
+    JITHostError,
+    ToolSpec,
+    _read_wire_tool_error,
+    _wire_tool_error,
+    decode_value,
+    encode_value,
+)
 from .repo import LoadedRepo, load_repo, scan_repo
 
 #: How often the child asks the kernel whether the agent that started it is still its parent.
@@ -147,7 +156,7 @@ class _Server:
             if frame.get("ok"):
                 waiter.succeed(frame.get("value"))
             else:
-                waiter.fail(JITHostError(str(frame.get("error", "The agent refused the call"))))
+                waiter.fail(_read_wire_tool_error(frame, "The agent refused the call"))
             return
         operation = frame.get("op")
         if operation == "load":
@@ -201,7 +210,7 @@ class _Server:
                 "reply_to": request_id,
                 "ok": False,
                 "kind": "invoke",
-                "error": f"{type(error).__name__}: {error}",
+                **_wire_tool_error(error),
             }
         self.write(answer)
 

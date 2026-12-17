@@ -17,6 +17,7 @@ from ..tools.base import (
     ToolExecutionMode,
     _bind_tool_call,
     _reset_tool_call,
+    _tool_error_text,
 )
 from ..tools.invocation import invoke_tool
 from .contract import AgentContract, mixin_api
@@ -141,7 +142,7 @@ class ToolRunnerMixin(AgentContract):
                 content = self._tool_content(await invoke_tool(context, call, registered), registered)
             except Exception as tool_error:
                 error = tool_error
-                content = str(tool_error)
+                content = _tool_error_text(tool_error)
         finally:
             _reset_tool_call(token)
         completed_ns = monotonic_ns()

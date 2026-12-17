@@ -257,8 +257,6 @@ def test_the_tool_is_typed_the_way_the_model_is_told():
 async def test_the_tool_takes_its_arguments_by_name_and_validates_them(here: Path):
     assert (await bash({"command": "echo hi"})).strip() == "hi"
     with pytest.raises(ValidationError):
-        await bash({"command": "echo hi", "timeout_seconds": 601})
-    with pytest.raises(ValidationError):
         await bash({"command": ""})
 
 

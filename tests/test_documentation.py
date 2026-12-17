@@ -185,9 +185,11 @@ def test_all_user_guide_python_snippets_parse(documentation):
 
 def test_user_facing_tool_snippets_register_without_running_handlers(documentation):
     """Catch invalid decorator guidance that syntax-only checks cannot detect."""
-    from typing import Literal
+    from typing import Annotated, Literal
 
-    from zett_agent.tools.base import AgentTool, ToolExecutionMode, tool
+    from pydantic import Field
+
+    from zett_agent.tools import AgentTool, ToolExecutionMode, normalize_numeric_args, tool
 
     _, output = documentation
     snippets = list(manual_python_blocks(output))
@@ -209,7 +211,14 @@ def test_user_facing_tool_snippets_register_without_running_handlers(documentati
                 for decorator in node.decorator_list
             ):
                 continue
-            namespace = {"tool": tool, "ToolExecutionMode": ToolExecutionMode, "Literal": Literal}
+            namespace = {
+                "tool": tool,
+                "ToolExecutionMode": ToolExecutionMode,
+                "Literal": Literal,
+                "Annotated": Annotated,
+                "Field": Field,
+                "normalize_numeric_args": normalize_numeric_args,
+            }
             try:
                 exec(compile(ast.Module(body=[node], type_ignores=[]), str(page), "exec"), namespace)
             except Exception as error:

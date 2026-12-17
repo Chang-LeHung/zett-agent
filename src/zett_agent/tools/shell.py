@@ -18,7 +18,7 @@ from typing import Annotated
 from pydantic import Field
 
 from .._compat import TypeAliasType
-from .base import tool
+from .base import normalize_numeric_args, tool
 from .output import Preview, stream_preview
 from .workspace import Located
 
@@ -163,6 +163,7 @@ def _discard_root(root: Path) -> None:
 
 
 @tool
+@normalize_numeric_args("timeout_seconds")
 async def bash(
     command: Command, work_dir: WorkDir | None = None, timeout_seconds: TimeoutSeconds = DEFAULT_TIMEOUT_SECONDS
 ) -> str:
@@ -171,7 +172,7 @@ async def bash(
     Args:
         command: Shell command to execute.
         work_dir: Directory to run in: absolute, a `~` path, or relative to the working directory. Omit it to run in the working directory.
-        timeout_seconds: Maximum command runtime in seconds; the default is 60.
+        timeout_seconds: Maximum command runtime in seconds; the default is 60. Values outside 1–600 are clamped.
 
     Returns:
         The command's captured output, with startup and final results kept within the byte and line limits; a

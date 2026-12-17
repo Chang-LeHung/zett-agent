@@ -549,4 +549,4 @@ async def test_invalid_ask_arguments_do_not_pause_the_agent():
     assert all(not isinstance(event, AskUserEvent) for event in events)
     failed = next(message for message in model.requests[1].messages if isinstance(message, ToolMessage))
     assert not failed.success
-    assert "validation error" in failed.content
+    assert failed.content.startswith("Invalid arguments for ask_user: question:")

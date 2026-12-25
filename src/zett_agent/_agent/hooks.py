@@ -62,11 +62,16 @@ class ExtensionHooksMixin(AgentContract):
     async def _broadcast(self, hook: str, context: AgentRunContext, *arguments: Any) -> None:
         """Call one lifecycle hook, such as ``"before_run"``, on every extension in priority order.
 
-        An error from one extension stops the broadcast and propagates; the extensions after it are
-        not called, and work already done is not rolled back.
+        An extension that keeps the hook's default implementation is skipped, because
+        that default does nothing. An error from one extension stops the broadcast and
+        propagates; the extensions after it are not called, and work already done is not
+        rolled back.
         """
+        from ..extensions.base import _overrides_hook
+
         for extension in self.extensions:
-            await getattr(extension, hook)(context, *arguments)
+            if _overrides_hook(extension, hook):
+                await getattr(extension, hook)(context, *arguments)
 
     @mixin_api
     def _stream_model_with_middleware(
@@ -75,7 +80,13 @@ class ExtensionHooksMixin(AgentContract):
         request: ModelRequest,
         model: AgentModel,
     ) -> AsyncIterator[ModelEvent]:
-        """Build one request middleware chain with registration order outside-in."""
+        """Build one request middleware chain with registration order outside-in.
+
+        Only extensions that override ``on_model_request`` wrap the request: the default
+        middleware is a transparent pass-through, so including it would add one async
+        generator layer per streamed event for no effect.
+        """
+        from ..extensions.base import _overrides_hook
 
         def send(current: ModelRequest) -> AsyncIterator[ModelEvent]:
             # Middleware can supply schemas independently of the live registry.
@@ -97,6 +108,8 @@ class ExtensionHooksMixin(AgentContract):
 
         call_next: ModelRequestNext = send
         for extension in reversed(self.extensions):
+            if not _overrides_hook(extension, "on_model_request"):
+                continue
             inner = call_next
 
             def wrapped(

@@ -155,11 +155,13 @@ See :doc:`application`.
 Compaction did not run
 ----------------------
 
-It needs a crossed size threshold *and* an older completed turn it can replace.
-The current turn is kept whole, so a single oversized turn is left alone. When
-the generated summary would not be smaller than the messages it replaces,
-``COMPACTION_COMPLETED`` reports ``applied=False``. See
-:doc:`../examples/compaction` for a reproducible test.
+It needs a crossed size threshold *and* compactable history it can replace.
+Recent turns are kept whole when an earlier turn boundary exists; a single
+oversized turn with local tool exchanges is split inside at a safe message
+boundary so its most recent messages stay, while a step paused on an open
+hosted tool call stays whole. When the generated summary would not be smaller
+than the messages it replaces, ``COMPACTION_COMPLETED`` reports
+``applied=False``. See :doc:`../examples/compaction` for a reproducible test.
 
 The page has no navigation
 --------------------------

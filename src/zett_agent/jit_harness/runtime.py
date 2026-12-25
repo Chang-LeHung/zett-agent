@@ -1173,8 +1173,11 @@ class JITHarness(HarnessCalls):
         token = _bind_tool_call(call.id)
         error: Exception | None = None
         try:
+            from ..extensions.base import _overrides_hook
+
             for extension in context.extensions:
-                await extension.before_tool(context, call)
+                if _overrides_hook(extension, "before_tool"):
+                    await extension.before_tool(context, call)
             try:
                 # The composition wrapper resolves live definitions itself.
                 # Keep it even when the request's base handler is unwrapped.
@@ -1189,7 +1192,8 @@ class JITHarness(HarnessCalls):
             original_content = deepcopy(content)
             result = ToolMessage(tool_call_id=call.id, name=name, content=content, success=error is None)
             for extension in context.extensions:
-                await extension.after_tool(context, call, result, error)
+                if _overrides_hook(extension, "after_tool"):
+                    await extension.after_tool(context, call, result, error)
             if error is not None:
                 raise error
             # Preserve raw Python values unless a lifecycle hook transformed

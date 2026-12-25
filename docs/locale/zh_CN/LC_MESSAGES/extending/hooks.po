@@ -21,8 +21,8 @@ msgid "Lifecycle hook reference"
 msgstr "生命周期钩子参考"
 
 #: ../../extending/hooks.rst:4
-msgid "All hooks receive :class:`~zett_agent.agent.AgentRunContext` unless noted. Lifecycle hooks are ordinary async functions returning None. ``accept`` is synchronous and returns bool. Lifecycle defaults are no-ops; middleware defaults transparently call the next layer. Override only what your extension needs."
-msgstr "除非另有说明，所有钩子都会收到\\ :class:`~zett_agent.agent.AgentRunContext`\\ 。生命周期钩子是返回 None 的普通异步函数。\\ ``accept`` 是同步的，返回 bool。生命周期钩子的默认实现是空操作；中间件的默认实现会透明地调用下一层。只覆盖你的扩展需要的部分。"
+msgid "All hooks receive :class:`~zett_agent.agent.AgentRunContext` unless noted. Lifecycle hooks are ordinary async functions returning None. ``accept`` is synchronous and returns bool. Lifecycle defaults are no-ops; middleware defaults transparently call the next layer. Override only what your extension needs: the runtime skips a hook that keeps its default implementation, so it adds no call and no middleware layer to a request."
+msgstr "除非另有说明，所有钩子都会收到\\ :class:`~zett_agent.agent.AgentRunContext`\\ 。生命周期钩子是返回 None 的普通异步函数。\\ ``accept`` 是同步的，返回 bool。生命周期钩子的默认实现是空操作；中间件的默认实现会透明地调用下一层。只覆盖你的扩展需要的部分：运行时会跳过保持默认实现的钩子，因此它不会为请求增加调用或中间件层。"
 
 #: ../../extending/hooks.rst:10
 msgid "Setup hooks"
@@ -232,8 +232,8 @@ msgid "Custom output does not become a phase transition simply because its paylo
 msgstr "自定义输出不会仅仅因为它的载荷里写着“working”就变成一次阶段切换。不要自行合成由核心循环拥有的 MODEL_STARTED、TOOL_STARTED 或终止事件。对于不应到达 UI 的扩展间内部通知，请改用 ``context.publish``\\ 。"
 
 #: ../../extending/hooks.rst:107
-msgid "``before_model`` receives ``(context, request)``. The runtime refreshes request messages and both tool registries before each extension and again before the provider call. Request fields are frozen; edit ``context.state.messages``, ``context.tools``, or ``context.server_tools`` to affect subsequent hooks and the provider. The supplied request is a shallow view at entry, not a live view of later registry changes."
-msgstr "``before_model`` 接收 ``(context, request)``\\ 。运行时会为每个扩展刷新请求消息和两个工具注册表，并在调用模型提供商之前再刷新一次。请求的字段是冻结的；要影响后续钩子和模型提供商，请修改 ``context.state.messages``、``context.tools`` 或 ``context.server_tools``\\ 。传入的 request 是进入时的浅层视图，不会反映之后注册表的变化。"
+msgid "``before_model`` receives ``(context, request)``. The runtime refreshes request messages and both tool registries before each extension that overrides it and again before the provider call. Request fields are frozen; edit ``context.state.messages``, ``context.tools``, or ``context.server_tools`` to affect subsequent hooks and the provider. The supplied request is a shallow view at entry, not a live view of later registry changes."
+msgstr "``before_model`` 接收 ``(context, request)``\\ 。运行时会为每个覆盖了该钩子的扩展刷新请求消息和两个工具注册表，并在调用模型提供商之前再刷新一次。请求的字段是冻结的；要影响后续钩子和模型提供商，请修改 ``context.state.messages``、``context.tools`` 或 ``context.server_tools``\\ 。传入的 request 是进入时的浅层视图，不会反映之后注册表的变化。"
 
 #: ../../extending/hooks.rst:115
 msgid "Notification and input hooks"

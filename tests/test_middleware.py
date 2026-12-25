@@ -14,6 +14,8 @@ from zett_agent.agent import (
 from zett_agent.client import create_agent
 from zett_agent.extensions.base import (
     AgentExtension,
+    AgentModelHooksMixin,
+    AgentRunHooksMixin,
     MiddlewareHook,
 )
 from zett_agent.messages import (
@@ -262,3 +264,117 @@ def test_sync_agent_accepts_the_same_async_middleware() -> None:
         assert agent.run("hello").content == "done"
 
     assert observed == ["sync-middleware"]
+
+
+async def test_default_model_request_middleware_is_skipped_without_adding_layers(monkeypatch) -> None:
+    async def fail(self, context, request, call_next):
+        raise AssertionError("a default pass-through model middleware must not be in the chain")
+
+    monkeypatch.setattr(MiddlewareHook, "on_model_request", fail)
+    order: list[str] = []
+
+    class Plain(AgentExtension):
+        pass
+
+    class Override(AgentExtension):
+        async def on_model_request(self, context, request, call_next):
+            order.append("override:before")
+            try:
+                async with aclosing(call_next(request)) as events:
+                    async for event in events:
+                        yield event
+            finally:
+                order.append("override:after")
+
+    class Model:
+        async def stream(self, request):
+            order.append("model")
+            yield ModelEvent.completed(ModelResponse(AssistantMessage(content="done")))
+
+    client = await create_agent(
+        Model(),
+        config=AgentRunConfig("skip-default-model-middleware"),
+        extensions=[Plain(), Override()],
+    )
+
+    assert (await client.run("hello")).content == "done"
+    assert order == ["override:before", "model", "override:after"]
+
+
+async def test_default_tool_middleware_is_skipped_without_adding_layers(monkeypatch) -> None:
+    async def fail(self, context, call, call_next):
+        raise AssertionError("a default pass-through tool middleware must not be in the chain")
+
+    monkeypatch.setattr(MiddlewareHook, "on_tool_call", fail)
+    order: list[str] = []
+
+    class Plain(AgentExtension):
+        pass
+
+    class Override(AgentExtension):
+        async def on_tool_call(self, context, call, call_next):
+            order.append("before")
+            result = await call_next()
+            order.append("after")
+            return result
+
+    @tool(guidelines="Use in middleware tests.")
+    def ping() -> str:
+        """Return a fixed string."""
+        order.append("handler")
+        return "pong"
+
+    class Model:
+        def __init__(self) -> None:
+            self.requests = []
+
+        async def stream(self, request):
+            self.requests.append(request)
+            message = (
+                AssistantMessage(tool_calls=(ToolCall("ping-1", "ping"),))
+                if len(self.requests) == 1
+                else AssistantMessage(content="done")
+            )
+            yield ModelEvent.completed(ModelResponse(message))
+
+    agent = await Agent.create(
+        Model(),
+        config=AgentRunConfig("skip-default-tool-middleware"),
+        tools=[ping],
+        extensions=[Plain(), Override()],
+    )
+
+    assert (await agent.run("ping")).content == "done"
+    assert order == ["before", "handler", "after"]
+
+
+async def test_default_lifecycle_hooks_are_skipped(monkeypatch) -> None:
+    async def fail(self, *args):
+        raise AssertionError("a default empty lifecycle hook must not be called")
+
+    monkeypatch.setattr(AgentRunHooksMixin, "before_run", fail)
+    monkeypatch.setattr(AgentModelHooksMixin, "before_model", fail)
+    seen: list[str] = []
+
+    class Plain(AgentExtension):
+        pass
+
+    class Override(AgentExtension):
+        async def before_run(self, context):
+            seen.append("before_run")
+
+        async def before_model(self, context, request):
+            seen.append("before_model")
+
+    class Model:
+        async def stream(self, request):
+            yield ModelEvent.completed(ModelResponse(AssistantMessage(content="done")))
+
+    client = await create_agent(
+        Model(),
+        config=AgentRunConfig("skip-default-lifecycle-hooks"),
+        extensions=[Plain(), Override()],
+    )
+
+    assert (await client.run("hello")).content == "done"
+    assert seen == ["before_run", "before_model"]

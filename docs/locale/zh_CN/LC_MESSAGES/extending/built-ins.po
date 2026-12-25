@@ -177,8 +177,8 @@ msgid "CompactionExtension"
 msgstr "CompactionExtension"
 
 #: ../../../Users/huchang/zett-agent/docs/extending/built-ins.rst:50
-msgid "Summarize older complete turns before a model step."
-msgstr "在一次模型步骤之前，对更早的完整轮次做摘要。"
+msgid "Summarize older dialogue before a model step when context exceeds a limit."
+msgstr "当上下文超过限制时，在模型步骤之前对较早的对话做摘要。"
 
 #: ../../../Users/huchang/zett-agent/docs/extending/built-ins.rst:51
 msgid "Token estimates and model context limits must be configured appropriately."

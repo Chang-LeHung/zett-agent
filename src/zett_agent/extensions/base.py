@@ -261,8 +261,8 @@ class AgentEventHooksMixin:
     def accept(self, config: AgentRunConfig | None, event: ExternalEvent) -> bool:
         """Handle one external event and report whether it was accepted.
 
-        The Agent broadcasts each event to every registered extension. Override
-        this synchronous hook when an extension waits for input from another
+        The Agent offers each event to every registered extension that overrides
+        this hook. Override it when an extension waits for input from another
         thread, HTTP request, TUI, or Web UI. The default ignores the event.
         Config is passed separately and can be None before initialization.
         Each extension decides whether the supplied identity and payload match
@@ -487,3 +487,14 @@ class AgentExtension(
     @name.setter
     def name(self, value: str) -> None:
         self._extension_name = value
+
+
+def _overrides_hook(extension: AgentExtension, hook: str) -> bool:
+    """Return whether ``extension`` implements ``hook`` rather than inheriting the default.
+
+    Lifecycle defaults are empty coroutines and middleware defaults only pass through.
+    The runtime skips an extension whose hook is still the base implementation, so it
+    adds neither a call at every lifecycle point nor a generator layer to every stream.
+    """
+    method = getattr(extension, hook)
+    return getattr(method, "__func__", method) is not getattr(AgentExtension, hook)

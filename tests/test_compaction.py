@@ -13,7 +13,7 @@ from zett_agent.events import (
     AgentPhase,
 )
 from zett_agent.exceptions import AgentProtocolError
-from zett_agent.extensions.base import AgentExtension
+from zett_agent.extensions.base import AgentExtension, AgentMaintenanceHooksMixin
 from zett_agent.extensions.compaction import CompactedMessage, CompactionExtension
 from zett_agent.extensions.events import CompactionEvent
 from zett_agent.messages import (
@@ -403,6 +403,208 @@ def test_select_compaction_window_keeps_whole_turns_and_skips_checkpoint_prefixe
     )
 
 
+def _oversized_turn():
+    return [
+        UserMessage(content="Solve the huge task"),
+        AssistantMessage(tool_calls=(ToolCall("c1", "lookup"),)),
+        ToolMessage(tool_call_id="c1", name="lookup", content="First result"),
+        AssistantMessage(tool_calls=(ToolCall("c2", "lookup"),)),
+        ToolMessage(tool_call_id="c2", name="lookup", content="Second result"),
+        AssistantMessage(content="Finished the huge task"),
+    ]
+
+
+@pytest.mark.parametrize("keep_recent_tokens", [1, 2, 3])
+def test_select_compaction_window_splits_one_oversized_turn_without_a_user_boundary(keep_recent_tokens):
+    messages = _oversized_turn()
+
+    window = CompactionExtension._select_compaction_window(
+        messages,
+        keep_recent_tokens=keep_recent_tokens,
+        count_tokens=len,
+    )
+
+    assert window is not None
+    instructions, older, recent = window
+    assert instructions == []
+    assert older and recent
+    assert isinstance(recent[0], AssistantMessage)
+    assert [*older, *recent] == messages
+
+
+@pytest.mark.parametrize("keep_recent_tokens", [2, 3])
+def test_select_compaction_window_keeps_tool_results_with_their_call(keep_recent_tokens):
+    messages = [
+        UserMessage(content="Solve the huge task"),
+        AssistantMessage(tool_calls=(ToolCall("c1", "lookup"), ToolCall("c2", "lookup"))),
+        ToolMessage(tool_call_id="c1", name="lookup", content="First result"),
+        ToolMessage(tool_call_id="c2", name="lookup", content="Second result"),
+        AssistantMessage(content="Finished the huge task"),
+    ]
+
+    window = CompactionExtension._select_compaction_window(
+        messages, keep_recent_tokens=keep_recent_tokens, count_tokens=len
+    )
+
+    assert window is not None
+    _, older, recent = window
+    assert older == [messages[0]]
+    assert recent == messages[1:]
+
+
+def test_select_compaction_window_ignores_an_orphan_tool_result():
+    messages = [UserMessage(content="Question"), ToolMessage(tool_call_id="c1", name="lookup", content="Result")]
+
+    assert CompactionExtension._select_compaction_window(messages, keep_recent_tokens=1, count_tokens=len) is None
+
+
+def test_select_compaction_window_leaves_a_paused_hosted_tool_step_whole():
+    paused = AssistantMessage(
+        content="",
+        replay_blocks=({"type": "server_tool_use", "id": "hosted-1"},),
+    )
+
+    assert (
+        CompactionExtension._select_compaction_window(
+            [UserMessage(content="Search the web"), paused], keep_recent_tokens=1, count_tokens=len
+        )
+        is None
+    )
+    assert (
+        CompactionExtension._select_compaction_window(
+            [
+                UserMessage(content="Search the web"),
+                AssistantMessage(tool_calls=(ToolCall("c1", "lookup"),)),
+                ToolMessage(tool_call_id="c1", name="lookup", content="Result"),
+                paused,
+            ],
+            keep_recent_tokens=1,
+            count_tokens=len,
+        )
+        is None
+    )
+
+
+def test_select_compaction_window_splits_a_turn_after_a_finished_hosted_tool():
+    messages = [
+        UserMessage(content="Search and then inspect"),
+        AssistantMessage(tool_calls=(ToolCall("c1", "lookup"),)),
+        ToolMessage(tool_call_id="c1", name="lookup", content="Result"),
+        AssistantMessage(
+            content="Used the search.",
+            replay_blocks=(
+                {"type": "server_tool_use", "id": "h1"},
+                {"type": "web_search_tool_result", "tool_use_id": "h1"},
+            ),
+        ),
+    ]
+
+    window = CompactionExtension._select_compaction_window(messages, keep_recent_tokens=1, count_tokens=len)
+
+    assert window is not None
+    _, older, recent = window
+    assert older == messages[:3]
+    assert recent == [messages[3]]
+
+
+def test_select_compaction_window_does_not_split_a_turn_without_local_tool_exchanges():
+    answer = [UserMessage(content="Huge prompt"), AssistantMessage(content="Long answer")]
+    assert CompactionExtension._select_compaction_window(answer, keep_recent_tokens=1, count_tokens=len) is None
+
+    follow_up = [
+        CompactedMessage(content="Checkpoint"),
+        UserMessage(content="Follow-up"),
+        AssistantMessage(content="Done"),
+    ]
+    assert CompactionExtension._select_compaction_window(follow_up, keep_recent_tokens=1, count_tokens=len) is None
+
+
+async def test_compaction_leaves_a_paused_hosted_tool_step_whole():
+    model = SummaryModel()
+    messages = [
+        UserMessage(content="Search the web"),
+        AssistantMessage(content="", replay_blocks=({"type": "server_tool_use", "id": "hosted-1"},)),
+    ]
+    state = context(list(messages))
+
+    events = await compact(
+        CompactionExtension(model, max_tokens=1, keep_recent_tokens=1, count_tokens=len),
+        state,
+    )
+
+    assert events == []
+    assert model.requests == []
+    assert list(state.state.messages) == messages
+
+
+async def test_compaction_splits_one_oversized_turn_without_a_user_boundary():
+    model = SummaryModel()
+    messages = _oversized_turn()
+    state = context(list(messages))
+
+    events = await compact(
+        CompactionExtension(model, max_tokens=2, keep_recent_tokens=2, count_tokens=len),
+        state,
+    )
+
+    assert [event.type for event in events] == [
+        AgentEventType.COMPACTION_STARTED,
+        AgentEventType.COMPACTION_TEXT_DELTA,
+        AgentEventType.COMPACTION_COMPLETED,
+    ]
+    assert isinstance(state.state.messages[0], CompactedMessage)
+    assert list(state.state.messages[1:]) == messages[3:]
+    assert model.requests[0].messages[1:-1] == tuple(messages[:3])
+    record = state.extensions[0].events[0]
+    assert (record.compressed_from, record.compressed_to) == (1, 3)
+    assert (record.kept_from, record.kept_to) == (4, 6)
+
+
+async def test_compaction_splits_a_completed_turn_when_the_retention_tail_lands_inside_it():
+    model = SummaryModel()
+    messages = [
+        UserMessage(content="Huge first request"),
+        AssistantMessage(tool_calls=(ToolCall("c1", "lookup"),)),
+        ToolMessage(tool_call_id="c1", name="lookup", content="First result"),
+        AssistantMessage(tool_calls=(ToolCall("c2", "lookup"),)),
+        ToolMessage(tool_call_id="c2", name="lookup", content="Second result"),
+        AssistantMessage(tool_calls=(ToolCall("c3", "lookup"),)),
+        ToolMessage(tool_call_id="c3", name="lookup", content="Third result"),
+        AssistantMessage(content="Finished the huge task"),
+        UserMessage(content="Follow-up request"),
+        AssistantMessage(content="Follow-up answer"),
+    ]
+    state = context(list(messages))
+
+    await compact(CompactionExtension(model, max_tokens=2, keep_recent_tokens=3, count_tokens=len), state)
+
+    assert isinstance(state.state.messages[0], CompactedMessage)
+    assert list(state.state.messages[1:]) == messages[7:]
+    assert model.requests[0].messages[1:-1] == tuple(messages[:7])
+
+
+async def test_compaction_folds_a_checkpoint_when_a_later_turn_has_to_be_split():
+    model = SummaryModel()
+    checkpoint = CompactedMessage(content="Earlier checkpoint")
+    follow_up = [
+        UserMessage(content="Follow-up request"),
+        AssistantMessage(tool_calls=(ToolCall("c1", "lookup"),)),
+        ToolMessage(tool_call_id="c1", name="lookup", content="First result"),
+        AssistantMessage(tool_calls=(ToolCall("c2", "lookup"),)),
+        ToolMessage(tool_call_id="c2", name="lookup", content="Second result"),
+        AssistantMessage(content="Finished the follow-up"),
+    ]
+    state = context([checkpoint, *follow_up])
+
+    await compact(CompactionExtension(model, max_tokens=2, keep_recent_tokens=4, count_tokens=len), state)
+
+    assert isinstance(state.state.messages[0], CompactedMessage)
+    assert state.state.messages[0] is not checkpoint
+    assert list(state.state.messages[1:]) == follow_up[1:]
+    assert model.requests[0].messages[1] is checkpoint
+    assert model.requests[0].messages[2:-1] == (follow_up[0],)
+
+
 async def test_a_forced_pass_compacts_what_the_threshold_leaves_alone():
     """The hook asks for a pass; the automatic call keeps its threshold."""
 
@@ -529,3 +731,33 @@ async def test_compact_returns_none_below_threshold_without_a_model_call():
 
     assert await extension.compact(state) is None
     assert model.requests == []
+
+
+async def test_maintenance_pass_skips_an_extension_with_the_default_on_compact(monkeypatch):
+    async def fail(self, context):
+        raise AssertionError("the default empty on_compact hook must be skipped")
+
+    monkeypatch.setattr(AgentMaintenanceHooksMixin, "on_compact", fail)
+    compacted: list[str] = []
+
+    class Plain(AgentExtension):
+        pass
+
+    class Recorder(AgentExtension):
+        async def on_compact(self, context):
+            compacted.append(context.session_id)
+
+    class PrimaryModel:
+        async def stream(self, request):
+            raise AssertionError("compaction must not call the primary model")
+            yield  # pragma: no cover
+
+    agent = await Agent.create(
+        PrimaryModel(),
+        extensions=[Plain(), Recorder()],
+        config=AgentRunConfig(session_id="maintenance-skip"),
+    )
+    client = AgentClient(agent)
+
+    assert await client.compact() is None
+    assert compacted == ["maintenance-skip"]

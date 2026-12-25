@@ -157,8 +157,8 @@ msgid "Running out of context"
 msgstr "上下文耗尽时"
 
 #: ../../learn/sessions.rst:170
-msgid "Add :class:`~zett_agent.extensions.compaction.CompactionExtension` to summarize older turns when the conversation approaches the model's limit. Recent turns are kept whole, including their tool calls and results, and a summary that would not be smaller is discarded. See :doc:`../examples/compaction`."
-msgstr "添加 :class:`~zett_agent.extensions.compaction.CompactionExtension` 可以在对话接近模型上限时摘要较早的轮次。最近的轮次会完整保留，包括它们的工具调用和工具结果，而不会让内容变小的摘要会被丢弃。参见 :doc:`../examples/compaction`\\ 。"
+msgid "Add :class:`~zett_agent.extensions.compaction.CompactionExtension` to summarize older turns when the conversation approaches the model's limit. Recent turns are kept whole when compactable history precedes them; an oversized turn with local tool exchanges is split at a safe message boundary so its latest messages stay. A summary that would not be smaller is discarded. See :doc:`../examples/compaction`."
+msgstr "添加 :class:`~zett_agent.extensions.compaction.CompactionExtension` 可以在对话接近模型上限时摘要较早的轮次。当它前面还有可压缩的历史时，最近的轮次会完整保留；包含本地工具交互的超长轮次会在安全的消息边界处拆开，从而保留最近的消息。不会让内容变小的摘要会被丢弃。参见 :doc:`../examples/compaction`\\ 。"
 
 #: ../../learn/sessions.rst:175
 msgid "Next: understand :doc:`../concepts/context`, or move to :doc:`../extending/index` to build your own behavior."

@@ -1,8 +1,9 @@
 Compact without losing history
 ==================================
 
-Summarize older turns while keeping the original stored messages. Recent turns
-remain available in full, so a long conversation can continue within your
+Summarize older turns while keeping the original stored messages. Recent
+messages remain available — whole turns when possible, or the latest exchanges
+of an oversized turn — so a long conversation can continue within your
 configured context budget.
 
 Run it
@@ -60,10 +61,14 @@ the estimate includes system instructions and tool definitions. Reported input
 usage from a previous model step can improve that estimate.
 
 ``keep_recent_tokens`` is a minimum, not a hard upper bound. The containing
-user turn is kept whole with its assistant/tool messages. One oversized current
-turn cannot be solved by splitting it; reduce its input/tool results or choose
-a larger context window. The built-in text tokenizer is an estimate, especially
-for images, and does not discover your endpoint's actual context capacity.
+user turn is kept whole with its assistant/tool messages when compactable
+history precedes it. When one very long request with local tool exchanges
+leaves no earlier turn boundary, the cutoff splits inside that turn at a safe
+message boundary so the most recent messages are still kept; it never
+separates a tool result from the call that produced it, and a step paused on
+an open hosted tool call stays whole. The built-in text tokenizer is an
+estimate, especially for images, and does not discover your endpoint's actual
+context capacity.
 
 What to configure
 -----------------
@@ -90,7 +95,7 @@ Ask for compaction
 --------------------
 
 ``CompactionExtension`` also runs on demand: ``AgentClient.compact`` restores the
-session, asks every extension to compact through ``on_compact``, and returns the
+session, asks every extension that overrides ``on_compact`` to compact, and returns the
 checkpoint it stored. No input message is appended and no primary model call is
 made, so a UI can summarize a conversation the moment a reader asks for it::
 
@@ -102,10 +107,11 @@ streamed run does, which is how the ``Compaction started`` lines above are
 produced.
 
 An explicit ``compact()`` pass does not wait for the automatic threshold. It
-still needs older complete dialogue to summarize, and skips a replacement that
-is not smaller. ``None`` can mean there is no eligible window or no useful
-reduction; it does not mean the request failed. ``COMPACTION_COMPLETED`` with
-``applied=False`` reports a generated summary that was discarded.
+still needs compactable dialogue to summarize — a checkpoint alone is not
+enough — and skips a replacement that is not smaller. ``None`` can mean there
+is no eligible window or no useful reduction; it does not mean the request
+failed. ``COMPACTION_COMPLETED`` with ``applied=False`` reports a generated
+summary that was discarded.
 
 Compaction is a model request and can incur charges or fail. A missing,
 empty, or tool-calling summary is a protocol error, not a successful checkpoint.

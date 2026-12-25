@@ -165,8 +165,8 @@ msgid "Compaction did not run"
 msgstr "压缩没有执行"
 
 #: ../../learn/troubleshooting.rst:158
-msgid "It needs a crossed size threshold *and* an older completed turn it can replace. The current turn is kept whole, so a single oversized turn is left alone. When the generated summary would not be smaller than the messages it replaces, ``COMPACTION_COMPLETED`` reports ``applied=False``. See :doc:`../examples/compaction` for a reproducible test."
-msgstr "它需要同时越过大小阈值，*并且*\\ 有一个更早的已完成轮次可供替换。当前轮次会完整保留，所以单个过大的轮次会被放过。如果生成的摘要并不比它替换的消息更小，``COMPACTION_COMPLETED``\\ 会报告 ``applied=False``\\ 。可复现的测试见\\ :doc:`../examples/compaction`\\ 。"
+msgid "It needs a crossed size threshold *and* compactable history it can replace. Recent turns are kept whole when an earlier turn boundary exists; a single oversized turn with local tool exchanges is split inside at a safe message boundary so its most recent messages stay, while a step paused on an open hosted tool call stays whole. When the generated summary would not be smaller than the messages it replaces, ``COMPACTION_COMPLETED`` reports ``applied=False``. See :doc:`../examples/compaction` for a reproducible test."
+msgstr "它需要同时越过大小阈值，*并且*\\ 有可供替换的可压缩历史。存在更早的轮次边界时，最近的轮次会完整保留；包含本地工具交互的单个过大轮次会在其内部的安全消息边界处拆开，从而保留最近的消息，而暂停在未闭合托管工具调用上的步骤会完整保留。如果生成的摘要并不比它替换的消息更小，``COMPACTION_COMPLETED``\\ 会报告 ``applied=False``\\ 。可复现的测试见\\ :doc:`../examples/compaction`\\ 。"
 
 #: ../../learn/troubleshooting.rst:165
 msgid "The page has no navigation"

@@ -7,7 +7,7 @@ from zett_agent.agent import (
     AgentRunContext,
     AgentState,
 )
-from zett_agent.extensions.base import AgentExtension
+from zett_agent.extensions.base import AgentEventHooksMixin, AgentExtension
 from zett_agent.extensions.compaction import CompactedMessage
 from zett_agent.extensions.events import (
     CompactionEvent,
@@ -99,6 +99,28 @@ async def test_publish_can_target_one_named_extension():
     await context.publish(event, target="second")
 
     assert calls == ["second"]
+
+
+async def test_publish_skips_an_extension_that_keeps_the_default_on_event(monkeypatch):
+    async def fail(self, context, event):
+        raise AssertionError("the default empty on_event hook must be skipped")
+
+    monkeypatch.setattr(AgentEventHooksMixin, "on_event", fail)
+    received = []
+
+    class Plain(AgentExtension):
+        pass
+
+    class Subscriber(AgentExtension):
+        async def on_event(self, context, event):
+            received.append(event)
+
+    event = CompactionEvent(1, 2, 3, 4, "Summary")
+    context = AgentRunContext(AgentRunConfig("session"), AgentState(), {}, (Plain(), Subscriber()))
+
+    await context.publish(event)
+
+    assert received == [event]
 
 
 @pytest.mark.parametrize("target", ["", "missing"])

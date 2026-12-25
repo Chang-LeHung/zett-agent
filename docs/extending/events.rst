@@ -28,8 +28,8 @@ count cache reads as input tokens or reasoning as additional output tokens.
 Run :doc:`../examples/observability` to inspect the complete example.
 
 To publish a custom internal notification, define a small ExtensionEvent subclass
-and ``await context.publish(event)``. Every extension's on_event receives it in
-priority order. Use a different event type when reacting, rather than recursively
+and ``await context.publish(event)``. Every extension that overrides ``on_event``
+receives it in priority order. Use a different event type when reacting, rather than recursively
 publishing the same event again. Internal events are not streamed automatically.
 
 Pass ``target="ExtensionName"`` to deliver only to the extension with that

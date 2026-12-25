@@ -116,21 +116,23 @@ class AgentContract(AgentPhaseTransitionMixin):
 
         # ================================================================== hooks (hooks.py)
         async def _broadcast(self, hook: str, context: AgentRunContext, *arguments: object) -> None:
-            """Call the lifecycle hook named ``hook`` (such as ``"before_run"``) on every extension.
+            """Call the lifecycle hook named ``hook`` (such as ``"before_run"``) on every extension that overrides it.
 
-            Extensions are called one after another in priority order, each with ``context`` and then
-            ``arguments``. An error from one stops the broadcast and propagates; later extensions are
-            not called and what earlier ones did is not undone. ``hook`` is a name, so it must be one
-            that :class:`~zett_agent.extensions.base.AgentExtension` defines.
+            Extensions that keep the default empty implementation are skipped. The rest are called
+            one after another in priority order, each with ``context`` and then ``arguments``. An
+            error from one stops the broadcast and propagates; later extensions are not called and
+            what earlier ones did is not undone. ``hook`` is a name, so it must be one that
+            :class:`~zett_agent.extensions.base.AgentExtension` defines.
             """
             ...
 
         def _stream_model_with_middleware(
             self, context: AgentRunContext, request: ModelRequest, model: AgentModel
         ) -> AsyncIterator[ModelEvent]:
-            """Start one model call and return its events, passed through every extension's request hook.
+            """Start one model call and return its events, passed through each request middleware.
 
-            Each extension's ``on_model_request`` wraps the next one and the first extension is the
+            Only extensions that override ``on_model_request`` are in the chain; the default is a
+            transparent pass-through. Each middleware wraps the next one and the first extension is the
             outermost, so it sees the request first and the events last. The innermost call is
             ``model.stream``. Nothing runs until the returned iterator is consumed.
             """

@@ -7,7 +7,7 @@ from zett_agent.agent import (
     AgentRunConfig,
 )
 from zett_agent.events import AgentEventType
-from zett_agent.extensions.base import AgentExtension
+from zett_agent.extensions.base import AgentEventHooksMixin, AgentExtension
 from zett_agent.extensions.external import ExternalEvent
 from zett_agent.messages import AssistantMessage
 from zett_agent.model import (
@@ -86,3 +86,25 @@ async def test_broadcast_preserves_objects_and_returns_all_accepting_names_in_pr
 
 def test_no_receivers_returns_empty_list():
     assert Agent(AnswerModel()).emit_external_event(ExternalEvent("unknown", {})) == []
+
+
+def test_external_event_routing_skips_extensions_with_the_default_accept(monkeypatch):
+    def fail(self, config, event):
+        raise AssertionError("the default accept hook must be skipped")
+
+    monkeypatch.setattr(AgentEventHooksMixin, "accept", fail)
+    received = []
+
+    class Plain(AgentExtension):
+        pass
+
+    class Receiver(AgentExtension):
+        def accept(self, config, event):
+            received.append(event)
+            return True
+
+    agent = Agent(AnswerModel(), extensions=[Plain(), Receiver()])
+    event = ExternalEvent("custom", {})
+
+    assert agent.emit_external_event(event) == ["Receiver"]
+    assert received == [event]

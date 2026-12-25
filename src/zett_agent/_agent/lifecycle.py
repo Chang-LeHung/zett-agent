@@ -237,14 +237,17 @@ class RequestLifecycleMixin(AgentContract):
 
     @mixin_api
     async def _run_compaction(self, context: AgentRunContext) -> None:
-        """Restore one session's history, then let every extension compact it."""
+        """Restore one session's history, then let every extension that overrides ``on_compact`` compact it."""
         async with self._request_scope(context, via_queue=True):
             await self._restore_context(context)
             # Setup-generated instructions are persisted before the pass, the
             # order a request writes them in.
             await self._settle_context(context)
+            from ..extensions.base import _overrides_hook
+
             for extension in self.extensions:
-                await extension.on_compact(context)
+                if _overrides_hook(extension, "on_compact"):
+                    await extension.on_compact(context)
             await self._complete_request(context)
 
     async def _handle_request_cancellation(self, context: AgentRunContext, cancellation: BaseException) -> None:

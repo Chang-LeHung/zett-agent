@@ -210,9 +210,16 @@ class ModelStepMixin(AgentContract):
         await context._emit_event(AgentEventType(event.type.value), **{field_name: payload})
 
     async def _notify_before_model(self, context: AgentRunContext, request: ModelRequest) -> None:
-        """Let every extension see the request, rebuilt from the context each time it is asked."""
+        """Let every extension that overrides ``before_model`` see the request, rebuilt from the context each time.
+
+        Extensions that keep the default empty ``before_model`` are skipped, so they do not
+        pay for rebuilding the request view on every model step.
+        """
+        from ..extensions.base import _overrides_hook
+
         for extension in self.extensions:
-            await extension.before_model(context, self._refresh_model_request(context, request))
+            if _overrides_hook(extension, "before_model"):
+                await extension.before_model(context, self._refresh_model_request(context, request))
 
     @staticmethod
     def _refresh_model_request(context: AgentRunContext, request: ModelRequest) -> ModelRequest:

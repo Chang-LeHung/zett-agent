@@ -221,6 +221,27 @@ def httpx_timeout(options: TimeoutOptions) -> httpx.Timeout:
     return httpx.Timeout(connect=options.connect, read=None, write=options.first_byte, pool=options.connect)
 
 
+def _set_timeout_deadline(timeout: object, when: float | None) -> None:
+    """Arm (absolute loop time) or disarm a timeout context on Python 3.10 and 3.11+.
+
+    ``asyncio.timeout`` reschedules; the ``async_timeout`` backport used on Python 3.10
+    has ``update`` and ``reject`` for the same two operations.
+    """
+    reschedule = getattr(timeout, "reschedule", None)
+    if reschedule is not None:
+        reschedule(when)
+    elif when is None:
+        reject = getattr(timeout, "reject", None)
+        if reject is None:
+            raise TypeError(f"{type(timeout).__name__} cannot disarm a timeout")
+        reject()
+    else:
+        update = getattr(timeout, "update", None)
+        if update is None:
+            raise TypeError(f"{type(timeout).__name__} cannot reschedule a timeout")
+        update(when)
+
+
 async def guard_idle(
     stream: AsyncIterable[T],
     options: TimeoutOptions,
@@ -234,21 +255,39 @@ async def guard_idle(
     limit for that first wait, which then covers connecting, the response headers and the first
     chunk. The wrapped stream is not closed here: whoever opened it still owns it.
 
+    One timeout context (``asyncio.timeout``, or its ``async_timeout`` backport on Python 3.10)
+    spans the whole stream and is disarmed while the consumer handles an item, so a token-heavy
+    response does not pay a fresh timeout context for every chunk and consumer time is not
+    counted as provider silence.
+
     Raises:
         ProviderTimeoutError: If a wait exceeds its limit.
     """
     iterator = stream.__aiter__()
     limit: float | None = first if first is not None else options.idle
     phase = "first_byte" if first is not None else "idle"
-    while True:
-        try:
-            item = await (iterator.__anext__() if limit is None else asyncio.wait_for(iterator.__anext__(), limit))
-        except StopAsyncIteration:
-            return
-        except (TimeoutError, asyncio.TimeoutError):
-            raise timeout_error(phase, limit) from None
-        yield item
-        limit, phase = options.idle, "idle"
+    if limit is None:
+        async for item in iterator:
+            yield item
+        return
+    loop = asyncio.get_running_loop()
+    try:
+        async with async_timeout(limit) as timeout:
+            while True:
+                try:
+                    item = await iterator.__anext__()
+                except StopAsyncIteration:
+                    return
+                limit, phase = options.idle, "idle"
+                _set_timeout_deadline(timeout, None)
+                yield item
+                if limit is None:
+                    async for item in iterator:
+                        yield item
+                    return
+                _set_timeout_deadline(timeout, loop.time() + limit)
+    except (TimeoutError, asyncio.TimeoutError):
+        raise timeout_error(phase, limit) from None
 
 
 def timeout_error(phase: str, seconds: float | None) -> ProviderTimeoutError:

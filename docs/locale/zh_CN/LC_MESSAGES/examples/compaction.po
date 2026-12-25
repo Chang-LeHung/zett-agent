@@ -21,8 +21,8 @@ msgid "Compact without losing history"
 msgstr "压缩而不丢失历史记录"
 
 #: ../../examples/compaction.rst:4
-msgid "Summarize older turns while keeping the original stored messages. Recent turns remain available in full, so a long conversation can continue within your configured context budget."
-msgstr "在保留原始已存储消息的同时总结较早的轮次。最近的轮次仍完整可用，因此长对话可以在你配置的上下文预算内继续进行。"
+msgid "Summarize older turns while keeping the original stored messages. Recent messages remain available — whole turns when possible, or the latest exchanges of an oversized turn — so a long conversation can continue within your configured context budget."
+msgstr "在保留原始已存储消息的同时总结较早的轮次。最近的消息仍可使用——能保留整轮时保留整轮，否则保留超长轮次中最近的交互——因此长对话可以在你配置的上下文预算内继续进行。"
 
 #: ../../examples/compaction.rst:9
 msgid "Run it"
@@ -52,11 +52,11 @@ msgstr "``model`` 是你的主适配器；``summarizing_model`` 是一个能够�
 msgid "The numbers above are illustrative, **not** a detected model limit. Set them for the model and expected tool outputs you actually use. Automatic compaction runs before a model step when its estimated context crosses ``max_tokens``; the estimate includes system instructions and tool definitions. Reported input usage from a previous model step can improve that estimate."
 msgstr "上面的数字只是示例，**不是**\\ 检测到的模型上限。请根据你实际使用的模型和预期工具输出来设置它们。当估计的上下文超过 ``max_tokens`` 时，自动压缩会在模型步骤之前运行；该估计包含系统指令和工具定义。之前某个模型步骤报告的输入用量可以改进这个估计。"
 
-#: ../../examples/compaction.rst:62
-msgid "``keep_recent_tokens`` is a minimum, not a hard upper bound. The containing user turn is kept whole with its assistant/tool messages. One oversized current turn cannot be solved by splitting it; reduce its input/tool results or choose a larger context window. The built-in text tokenizer is an estimate, especially for images, and does not discover your endpoint's actual context capacity."
-msgstr "``keep_recent_tokens`` 是一个下限，而不是硬性上限。包含它的用户轮次会连同其助手/工具消息一起完整保留。单个过大的当前轮次无法通过拆分它来解决；请减少它的输入/工具结果，或选择更大的上下文窗口。内置的文本分词器只是一个估计，对图像尤其如此，它也无法探知你端点实际的上下文容量。"
+#: ../../examples/compaction.rst:63
+msgid "``keep_recent_tokens`` is a minimum, not a hard upper bound. The containing user turn is kept whole with its assistant/tool messages when compactable history precedes it. When one very long request with local tool exchanges leaves no earlier turn boundary, the cutoff splits inside that turn at a safe message boundary so the most recent messages are still kept; it never separates a tool result from the call that produced it, and a step paused on an open hosted tool call stays whole. The built-in text tokenizer is an estimate, especially for images, and does not discover your endpoint's actual context capacity."
+msgstr "``keep_recent_tokens`` 是一个下限，而不是硬性上限。当它前面还有可压缩的历史时，包含切点的用户轮次会连同其助手/工具消息一起完整保留。当一个包含本地工具交互的超长请求前面没有任何轮次边界时，切点会在该轮次内部的安全消息边界处拆开，从而仍然保留最近的消息；它绝不会把工具结果与产生它的调用分开，暂停在未闭合托管工具调用上的步骤也会完整保留。内置的文本分词器只是一个估计，对图像尤其如此，它也无法探知你端点实际的上下文容量。"
 
-#: ../../examples/compaction.rst:69
+#: ../../examples/compaction.rst:73
 msgid "What to configure"
 msgstr "需要配置的内容"
 
@@ -76,17 +76,17 @@ msgstr "基于字词的 token 计数器只是一个确定性的测试夹具。�
 msgid "Ask for compaction"
 msgstr "主动请求压缩"
 
-#: ../../examples/compaction.rst:92
-msgid "``CompactionExtension`` also runs on demand: ``AgentClient.compact`` restores the session, asks every extension to compact through ``on_compact``, and returns the checkpoint it stored. No input message is appended and no primary model call is made, so a UI can summarize a conversation the moment a reader asks for it::"
-msgstr "``CompactionExtension`` 也支持按需运行：``AgentClient.compact`` 会恢复会话，通过 ``on_compact`` 请每个扩展执行压缩，并返回它存储的检查点。不会追加任何输入消息，也不会发起主模型调用，因此 UI 可以在读者提出要求的瞬间对对话进行总结::"
+#: ../../examples/compaction.rst:97
+msgid "``CompactionExtension`` also runs on demand: ``AgentClient.compact`` restores the session, asks every extension that overrides ``on_compact`` to compact, and returns the checkpoint it stored. No input message is appended and no primary model call is made, so a UI can summarize a conversation the moment a reader asks for it::"
+msgstr "``CompactionExtension`` 也支持按需运行：``AgentClient.compact`` 会恢复会话，请覆盖了 ``on_compact`` 的扩展执行压缩，并返回它存储的检查点。不会追加任何输入消息，也不会发起主模型调用，因此 UI 可以在读者提出要求的瞬间对对话进行总结::"
 
 #: ../../examples/compaction.rst:100
 msgid "The events of the pass reach the client's ``event_dispatcher`` exactly as a streamed run does, which is how the ``Compaction started`` lines above are produced."
 msgstr "这一轮的事件会像流式运行那样到达客户端的 ``event_dispatcher``，上面那些 ``Compaction started`` 行就是这样产生的。"
 
-#: ../../examples/compaction.rst:104
-msgid "An explicit ``compact()`` pass does not wait for the automatic threshold. It still needs older complete dialogue to summarize, and skips a replacement that is not smaller. ``None`` can mean there is no eligible window or no useful reduction; it does not mean the request failed. ``COMPACTION_COMPLETED`` with ``applied=False`` reports a generated summary that was discarded."
-msgstr "显式的 ``compact()`` 过程不会等待自动阈值。它仍然需要较早的完整对话来总结，并且会跳过没有变小的替换结果。\\ ``None`` 可能表示没有符合条件的窗口，或者没有有用的压缩；它并不意味着请求失败。带有 ``applied=False`` 的 ``COMPACTION_COMPLETED`` 表示生成了一个摘要但被丢弃了。"
+#: ../../examples/compaction.rst:109
+msgid "An explicit ``compact()`` pass does not wait for the automatic threshold. It still needs compactable dialogue to summarize — a checkpoint alone is not enough — and skips a replacement that is not smaller. ``None`` can mean there is no eligible window or no useful reduction; it does not mean the request failed. ``COMPACTION_COMPLETED`` with ``applied=False`` reports a generated summary that was discarded."
+msgstr "显式的 ``compact()`` 过程不会等待自动阈值。它仍然需要可压缩的对话来总结——仅有检查点是不够的——并且会跳过没有变小的替换结果。\\ ``None`` 可能表示没有符合条件的窗口，或者没有有用的压缩；它并不意味着请求失败。带有 ``applied=False`` 的 ``COMPACTION_COMPLETED`` 表示生成了一个摘要但被丢弃了。"
 
 #: ../../examples/compaction.rst:110
 msgid "Compaction is a model request and can incur charges or fail. A missing, empty, or tool-calling summary is a protocol error, not a successful checkpoint. Summaries are lossy: use tests and review their content for workflows where exact historical wording is important. Keep the raw log for a full transcript."

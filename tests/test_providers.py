@@ -808,6 +808,116 @@ async def test_anthropic_provider_streams_text_and_tool_use() -> None:
     assert response.message.provider == "anthropic"
 
 
+async def test_anthropic_stream_reads_delta_events_without_dumping_them(monkeypatch) -> None:
+    from anthropic.types import RawContentBlockDeltaEvent, RawContentBlockStopEvent, RawMessageStopEvent
+
+    def fail_dump(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("delta and stop events must be read directly, not dumped")
+
+    for event_type in (RawContentBlockDeltaEvent, RawContentBlockStopEvent, RawMessageStopEvent):
+        monkeypatch.setattr(event_type, "model_dump", fail_dump)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=_anthropic_sse_body(
+                [
+                    {
+                        "type": "message_start",
+                        "message": {"id": "msg_1", "usage": {"input_tokens": 5, "output_tokens": 0}},
+                    },
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hel"}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "lo"}},
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": {"type": "tool_use", "id": "toolu_1", "name": "add", "input": {}},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {"type": "input_json_delta", "partial_json": '{"a": 1}'},
+                    },
+                    {"type": "content_block_stop", "index": 1},
+                    {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 3}},
+                    {"type": "message_stop"},
+                ]
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    provider = AnthropicProvider(
+        model="claude-3-5-sonnet",
+        api_key="sk-ant",
+        base_url="https://api.anthropic.com",
+        transport=_mock_transport(handler),
+    )
+    events = await _collect(provider.stream(ModelRequest(messages=(UserMessage(content="Hello"),))))
+
+    text = "".join(event.delta for event in events if event.type is ModelEventType.TEXT_DELTA)
+    assert text == "Hello"
+    response = [event for event in events if event.type is ModelEventType.RESPONSE][0].response
+    assert response.message.tool_calls == (ToolCall(id="toolu_1", name="add", arguments={"a": 1}),)
+
+
+async def test_anthropic_provider_sends_the_prepared_body_without_messages_create(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            content=_anthropic_sse_body(
+                [
+                    {
+                        "type": "message_start",
+                        "message": {"id": "msg_1", "usage": {"input_tokens": 5, "output_tokens": 0}},
+                    },
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Done."}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+                    {"type": "message_stop"},
+                ]
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    provider = AnthropicProvider(
+        model="claude-3-5-sonnet",
+        api_key="sk-ant",
+        base_url="https://api.anthropic.com",
+        transport=_mock_transport(handler),
+        extra_body={"metadata": {"user_id": "u-1"}, "thinking": {"type": "enabled"}, "max_tokens": 77},
+    )
+
+    async def fail_create(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the SDK's typed messages.create path must not run")
+
+    monkeypatch.setattr(provider._client.messages, "create", fail_create)
+    events = await _collect(
+        provider.stream(
+            ModelRequest(
+                messages=(UserMessage(content="Hello"),),
+                reasoning_effort=ReasoningEffort.MEDIUM,
+            )
+        )
+    )
+
+    assert captured["url"] == "https://api.anthropic.com/v1/messages"
+    assert captured["body"]["metadata"] == {"user_id": "u-1"}
+    # extra_body merges into the prepared body last, so it overrides both the adapter's
+    # request fields (thinking) and a built body key (max_tokens).
+    assert captured["body"]["thinking"] == {"type": "enabled"}
+    assert captured["body"]["max_tokens"] == 77
+    assert captured["body"]["output_config"] == {"effort": "medium"}
+    assert "extra_body" not in captured["body"]
+    assert [event.delta for event in events if event.type is ModelEventType.TEXT_DELTA] == ["Done."]
+
+
 async def test_anthropic_provider_can_disable_prompt_cache() -> None:
     captured: dict[str, Any] = {}
 

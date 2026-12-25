@@ -168,9 +168,11 @@ Running out of context
 ----------------------
 
 Add :class:`~zett_agent.extensions.compaction.CompactionExtension` to summarize
-older turns when the conversation approaches the model's limit. Recent turns are
-kept whole, including their tool calls and results, and a summary that would not
-be smaller is discarded. See :doc:`../examples/compaction`.
+older turns when the conversation approaches the model's limit. Recent turns
+are kept whole when compactable history precedes them; an oversized turn with
+local tool exchanges is split at a safe message boundary so its latest messages
+stay. A summary that would not be smaller is discarded. See
+:doc:`../examples/compaction`.
 
 Next: understand :doc:`../concepts/context`, or move to
 :doc:`../extending/index` to build your own behavior.

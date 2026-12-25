@@ -379,8 +379,11 @@ class AgentRunContext:
                 raise ValueError(f"Unknown extension event target: {target!r}")
             if len(extensions) > 1:
                 raise ValueError(f"Ambiguous extension event target: {target!r}")
+        from .extensions.base import _overrides_hook
+
         for extension in extensions:
-            await extension.on_event(self, event)
+            if _overrides_hook(extension, "on_event"):
+                await extension.on_event(self, event)
 
     async def append_message(
         self,
@@ -707,9 +710,9 @@ class Agent(
         acceptance decisions. The original event is forwarded without copying,
         interpreting, or modifying its payload.
 
-        Every registered extension receives the event in priority order,
-        including extensions after the first one that accepts it. This keeps the
-        caller independent from the extension that owns a protocol.
+        Every registered extension that overrides ``accept`` receives the event in
+        priority order, including extensions after the first one that accepts it. This
+        keeps the caller independent from the extension that owns a protocol.
 
         Examples:
             Usage::
@@ -728,8 +731,10 @@ class Agent(
             active = next(iter(self._active_configs.values()), None)
             routing = config if config is not None else (active if active is not None else self._initialized_config)
         accepted: list[str] = []
+        from .extensions.base import _overrides_hook
+
         for extension in self.extensions:
-            if extension.accept(routing, event):
+            if _overrides_hook(extension, "accept") and extension.accept(routing, event):
                 accepted.append(extension.name)
         return accepted
 
@@ -1079,10 +1084,10 @@ class Agent(
         """Compact the session's history without a user message or a model turn.
 
         The session is restored exactly as a request restores it — ``on_tool``,
-        then ``on_state`` — and every extension is asked to compact through its
-        ``on_compact`` hook. Nothing else happens: no input message is appended
-        and no primary model call is made, so a caller can summarize on demand
-        instead of waiting for the context to grow past a budget.
+        then ``on_state`` — and every extension that overrides ``on_compact`` is
+        asked to compact through that hook. Nothing else happens: no input message
+        is appended and no primary model call is made, so a caller can summarize on
+        demand instead of waiting for the context to grow past a budget.
 
         Args:
             config: Session identity; defaults to the initialized configuration.

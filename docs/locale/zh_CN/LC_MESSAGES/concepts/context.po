@@ -129,18 +129,18 @@ msgid ":class:`~zett_agent.extensions.compaction.CompactionExtension` watches th
 msgstr ":class:`~zett_agent.extensions.compaction.CompactionExtension` 会监视请求的大小，一旦超过阈值，就把较早的轮次替换成一条摘要。"
 
 #: ../../concepts/context.rst:77
-msgid "Recent turns are kept whole, including their tool calls and results."
-msgstr "最近的轮次会完整保留，包括其中的工具调用和工具结果。"
-
-#: ../../concepts/context.rst:78
-msgid "The current turn is never split, so one oversized turn is left alone."
-msgstr "当前轮次绝不会被拆开，所以单个过大的轮次会原样保留。"
+msgid "Recent messages are kept, preferring whole turns including their tool calls and results."
+msgstr "最近的消息会保留，优先完整保留整个轮次，包括其中的工具调用和工具结果。"
 
 #: ../../concepts/context.rst:79
+msgid "When one oversized turn leaves no earlier turn boundary — for example a single long request with hundreds of local tool steps — the cutoff splits inside that turn at a safe message boundary, so the most recent messages are still kept and a tool result never leaves the call that produced it. A step paused on an open hosted tool call stays whole."
+msgstr "当单个过大的轮次前面没有任何轮次边界时——例如一个包含数百步本地工具调用的超长请求——切点会在该轮次内部的安全消息边界处拆开，从而仍然保留最近的消息，并且工具结果绝不会与产生它的调用分离。暂停在未闭合托管工具调用上的步骤会完整保留。"
+
+#: ../../concepts/context.rst:84
 msgid "If the summary would not be smaller than what it replaces, nothing changes."
 msgstr "如果摘要并不比它替换掉的内容更小，那就什么都不改。"
 
-#: ../../concepts/context.rst:81
+#: ../../concepts/context.rst:85
 msgid "Configure it with ``max_tokens`` and ``keep_recent_tokens`` and watch the ``COMPACTION_*`` events. See :doc:`../examples/compaction`."
 msgstr "用 ``max_tokens`` 和 ``keep_recent_tokens`` 配置它，并观察 ``COMPACTION_*`` 事件。参见\\ :doc:`../examples/compaction`\\ 。"
 

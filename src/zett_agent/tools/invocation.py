@@ -42,6 +42,7 @@ async def invoke_tool(
     resolves the live registry itself; this preserves nested harness checks even
     when base registrations are intentionally left unwrapped.
     """
+    from ..extensions.base import _overrides_hook
 
     if registered._normalize_arguments is not None:
         # Normalize valid fields independently. Middleware can repair or reject invalid ones.
@@ -61,6 +62,8 @@ async def invoke_tool(
 
     call_next: ToolCallNext = invoke_handler
     for extension in reversed(context.extensions):
+        if not _overrides_hook(extension, "on_tool_call"):
+            continue
         inner = call_next
 
         async def wrapped(*, hook: AgentExtension = extension, next_handler: ToolCallNext = inner) -> ToolResult:

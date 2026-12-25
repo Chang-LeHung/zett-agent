@@ -47,7 +47,7 @@ runtime already provides them.
      - Track ordered tasks within the current request.
      - Only one in_progress item; lists are cleared at request end.
    * - CompactionExtension
-     - Summarize older complete turns before a model step.
+     - Summarize older dialogue before a model step when context exceeds a limit.
      - Token estimates and model context limits must be configured appropriately.
    * - GoalExtension
      - Continue externally selected Goal Mode work after private evaluation.

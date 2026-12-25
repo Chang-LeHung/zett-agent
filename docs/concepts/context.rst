@@ -74,8 +74,13 @@ When context runs out
 of the request and, when it crosses a threshold, replaces older turns with one
 summary.
 
-* Recent turns are kept whole, including their tool calls and results.
-* The current turn is never split, so one oversized turn is left alone.
+* Recent messages are kept, preferring whole turns including their tool calls
+  and results.
+* When one oversized turn leaves no earlier turn boundary — for example a
+  single long request with hundreds of local tool steps — the cutoff splits
+  inside that turn at a safe message boundary, so the most recent messages are
+  still kept and a tool result never leaves the call that produced it. A step
+  paused on an open hosted tool call stays whole.
 * If the summary would not be smaller than what it replaces, nothing changes.
 
 Configure it with ``max_tokens`` and ``keep_recent_tokens`` and watch the

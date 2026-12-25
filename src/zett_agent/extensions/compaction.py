@@ -67,6 +67,47 @@ def _count_message(message: AnyMessage) -> int:
     return _count_text(repr(message))
 
 
+def _is_turn_start(message: AnyMessage) -> bool:
+    return isinstance(message, (UserMessage, AgentMessage)) and not isinstance(message, CompactedMessage)
+
+
+def _has_open_server_tool(message: AnyMessage) -> bool:
+    """Whether an assistant message ends with a hosted tool call that has no result yet.
+
+    Providers replay hosted tool calls (Anthropic's ``server_tool_use`` and friends) as
+    opaque blocks. A paused step hands its still-open call to the next request, which
+    must continue the same conversation, so the fallback split below leaves such a step
+    alone instead of summarizing the turn around it.
+    """
+    if not isinstance(message, AssistantMessage):
+        return False
+    starts: set[str] = set()
+    results: set[str] = set()
+    for block in message.replay_blocks:
+        kind = block.get("type")
+        if not isinstance(kind, str):
+            continue
+        if kind.endswith("_tool_use"):
+            identifier = block.get("id")
+            if isinstance(identifier, str):
+                starts.add(identifier)
+        elif kind.endswith("_tool_result"):
+            identifier = block.get("tool_use_id")
+            if isinstance(identifier, str):
+                results.add(identifier)
+    return bool(starts - results)
+
+
+def _turn_has_local_tools(dialogue: Sequence[AnyMessage], start: int) -> bool:
+    """Whether the turn beginning at ``start`` contains a local tool exchange."""
+    index = start
+    while index < len(dialogue) and (index == start or not _is_turn_start(dialogue[index])):
+        if isinstance(dialogue[index], ToolMessage):
+            return True
+        index += 1
+    return False
+
+
 @dataclass(slots=True, kw_only=True)
 class CompactedMessage(UserMessage):
     """A summary of older dialogue, kept separate from system instructions."""
@@ -78,15 +119,21 @@ class CompactionExtension(AgentExtension):
     max_tokens measures provider-visible message content, including tool calls
     and a bounded estimate for each image. The default o200k_base tokenizer
     estimates text; inject count_tokens for provider-specific accounting.
-    keep_recent_tokens is a minimum: retain the whole user turn containing the
-    cutoff, including tool calls and results. The current turn is never split.
-    A single oversized turn therefore cannot be compacted by this extension.
+    keep_recent_tokens is a minimum: the cutoff prefers the start of the user
+    turn containing it. When no earlier turn leaves compactable history, as
+    with one oversized turn that spans the whole dialogue, a turn holding local
+    tool exchanges is split inside at a safe message boundary instead, so the
+    most recent messages stay and tool results remain next to the call that
+    produced them. A turn without local tool exchanges and a trailing step
+    paused on an open hosted tool call are left whole.
 
     Args:
         model: Model used to summarize older dialogue. None reuses the current
             request model, which is useful for a shared multi-session Agent.
         max_tokens: Estimated context threshold that triggers compaction.
-        keep_recent_tokens: Minimum recent token budget, extended to whole turns.
+        keep_recent_tokens: Minimum recent token budget, preferring whole turns
+            and splitting inside an oversized turn with local tool exchanges
+            when no earlier one exists.
         count_tokens: Optional provider-specific message token counter.
         reasoning_effort: Reasoning level used by the summary model.
 
@@ -167,26 +214,39 @@ class CompactionExtension(AgentExtension):
         keep_recent_tokens: int,
         count_tokens: Callable[[Sequence[AnyMessage]], int],
     ) -> tuple[list[SystemMessage], list[AnyMessage], list[AnyMessage]] | None:
-        """Split context into instructions, compactable history, and recent turns.
+        """Split context into instructions, compactable history, and recent messages.
 
         Returns None when there is nothing safe to compact: the retention budget
-        already covers the whole dialogue, no whole-turn boundary precedes the
-        cutoff, or the compactable prefix holds nothing but previous checkpoints.
+        already covers the whole dialogue, or the compactable prefix holds nothing
+        but previous checkpoints. The cutoff first walks back to the start of the
+        user turn containing it. When that leaves no compactable history — one
+        oversized turn spans the whole dialogue, or the retained turn follows only
+        checkpoints — a turn holding local tool exchanges is split inside at a
+        safe message boundary instead. A trailing step paused on an open hosted
+        tool call, and a turn without local tool exchanges, are left whole.
         """
         instructions: list[SystemMessage] = [m for m in messages if isinstance(m, SystemMessage)]
         dialogue: list[AnyMessage] = [m for m in messages if not isinstance(m, SystemMessage)]
         cutoff = len(dialogue)
         while cutoff > 0 and count_tokens(dialogue[cutoff:]) < keep_recent_tokens:
             cutoff -= 1
-        while cutoff > 0:
-            if isinstance(dialogue[cutoff], (UserMessage, AgentMessage)) and not isinstance(
-                dialogue[cutoff], CompactedMessage
-            ):
-                break
-            cutoff -= 1
         if cutoff <= 0:
             return None
-        older, recent = dialogue[:cutoff], dialogue[cutoff:]
+        boundary = cutoff
+        while boundary > 0:
+            if _is_turn_start(dialogue[boundary]):
+                break
+            boundary -= 1
+        if boundary <= 0 or all(isinstance(message, CompactedMessage) for message in dialogue[:boundary]):
+            turn_start = boundary if boundary > 0 else 0
+            if _has_open_server_tool(dialogue[-1]) or not _turn_has_local_tools(dialogue, turn_start):
+                return None
+            boundary = cutoff
+            while boundary > 0 and isinstance(dialogue[boundary], (ToolMessage, CompactedMessage)):
+                boundary -= 1
+        if boundary <= 0:
+            return None
+        older, recent = dialogue[:boundary], dialogue[boundary:]
         if all(isinstance(message, CompactedMessage) for message in older):
             return None
         return instructions, older, recent
@@ -263,9 +323,12 @@ class CompactionExtension(AgentExtension):
         Compaction runs when the provider-visible token estimate exceeds
         ``max_tokens``, or unconditionally when ``force`` is set — the on-demand
         entry points ask for a pass, and a reader who asks should not have to
-        wait for a budget to fill. ``keep_recent_tokens`` is a minimum: the whole
-        user turn containing the cutoff is retained, and the current turn is
-        never split, so a single oversized turn is left alone. When the summary
+        wait for a budget to fill. ``keep_recent_tokens`` is a minimum: the cutoff
+        prefers the start of the user turn containing it, and splits inside a
+        single oversized turn holding local tool exchanges at a safe message
+        boundary when no earlier turn leaves compactable history, so recent
+        messages are kept without needing a complete user message. A trailing
+        step paused on an open hosted tool call is left whole. When the summary
         is not smaller than the context it replaces, context is left unchanged.
 
         Args:

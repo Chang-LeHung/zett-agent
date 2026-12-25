@@ -4,7 +4,9 @@ Lifecycle hook reference
 All hooks receive :class:`~zett_agent.agent.AgentRunContext` unless noted. Lifecycle
 hooks are ordinary async functions returning None. ``accept`` is synchronous and
 returns bool. Lifecycle defaults are no-ops; middleware defaults transparently
-call the next layer. Override only what your extension needs.
+call the next layer. Override only what your extension needs: the runtime skips a
+hook that keeps its default implementation, so it adds no call and no middleware
+layer to a request.
 
 Setup hooks
 ---------------
@@ -105,8 +107,8 @@ are owned by the core loop. Use ``context.publish`` instead for internal
 extension-to-extension notifications that should not reach the UI.
 
 ``before_model`` receives ``(context, request)``. The runtime refreshes request
-messages and both tool registries before each extension and again before
-the provider call. Request fields are frozen; edit ``context.state.messages``,
+messages and both tool registries before each extension that overrides it and again
+before the provider call. Request fields are frozen; edit ``context.state.messages``,
 ``context.tools``, or ``context.server_tools`` to affect subsequent hooks and the
 provider. The supplied request is a shallow view at entry, not a live view of
 later registry changes.

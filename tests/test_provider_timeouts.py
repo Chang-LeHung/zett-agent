@@ -470,6 +470,15 @@ async def test_with_no_limits_the_guard_just_waits():
     assert items == [0]
 
 
+async def test_the_guard_does_not_count_consumer_time_between_items():
+    stream = guard_idle(numbers(0), TimeoutOptions(idle=0.05))
+
+    assert await stream.__anext__() == 0
+    await asyncio.sleep(0.2)  # longer than idle, spent by the consumer rather than the provider
+    with pytest.raises(StopAsyncIteration):
+        await stream.__anext__()
+
+
 # ------------------------------------------------------------- reaching the host
 
 

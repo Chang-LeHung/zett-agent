@@ -41,8 +41,8 @@ msgid "MessageAppendedEvent records message timing and model usage. The subscrib
 msgstr "MessageAppendedEvent 记录消息的时序和模型用量。订阅者不必通过观察文本在 UI 中到达来推断时序。不要把缓存读取重复计为输入 token，也不要把推理计为额外的输出 token。运行\\ :doc:`../examples/observability`\\ 查看完整示例。"
 
 #: ../../extending/events.rst:30
-msgid "To publish a custom internal notification, define a small ExtensionEvent subclass and ``await context.publish(event)``. Every extension's on_event receives it in priority order. Use a different event type when reacting, rather than recursively publishing the same event again. Internal events are not streamed automatically."
-msgstr "要发布自定义的内部通知，请定义一个小小的 ExtensionEvent 子类，然后调用 ``await context.publish(event)``\\ 。每个扩展的 on_event 都会按优先级顺序收到它。做出反应时请使用不同的事件类型，不要递归地再次发布同一个事件。内部事件不会自动流式传输。"
+msgid "To publish a custom internal notification, define a small ExtensionEvent subclass and ``await context.publish(event)``. Every extension that overrides ``on_event`` receives it in priority order. Use a different event type when reacting, rather than recursively publishing the same event again. Internal events are not streamed automatically."
+msgstr "要发布自定义的内部通知，请定义一个小小的 ExtensionEvent 子类，然后调用 ``await context.publish(event)``\\ 。覆盖了 ``on_event`` 的扩展都会按优先级顺序收到它。做出反应时请使用不同的事件类型，不要递归地再次发布同一个事件。内部事件不会自动流式传输。"
 
 #: ../../extending/events.rst:35
 msgid "Pass ``target=\"ExtensionName\"`` to deliver only to the extension with that registered name. A missing or ambiguous target raises ``ValueError``; omitting ``target`` preserves ordered broadcast behavior."

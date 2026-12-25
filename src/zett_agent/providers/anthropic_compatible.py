@@ -32,6 +32,7 @@ import re
 import ssl
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from ..json_types import JsonValue
@@ -444,6 +445,47 @@ def _unless_zero(late: int, earlier: int) -> int:
     return earlier if late == 0 and earlier else late
 
 
+#: Field of each content-block delta event that ``_read_event`` reads. A delta kind not
+#: listed here falls back to pydantic's dump, so a newer SDK variant keeps working.
+_DELTA_FIELDS = {
+    "text_delta": "text",
+    "thinking_delta": "thinking",
+    "signature_delta": "signature",
+    "input_json_delta": "partial_json",
+}
+
+
+@lru_cache(maxsize=1)
+def _stream_event_reader() -> Callable[[RawMessageStreamEvent], JsonObject]:
+    """Return the function that turns one SDK stream event into the dict ``_read_event`` reads.
+
+    It is built once, after a stream has already loaded the SDK. Deltas are nearly every
+    event of a response: reading their already-validated fields directly avoids one recursive
+    pydantic ``model_dump`` per chunk, while the rarer start and end events still dump so
+    every optional field arrives exactly as parsed.
+    """
+    from anthropic.types import RawContentBlockDeltaEvent, RawContentBlockStopEvent, RawMessageStopEvent
+
+    def read(event: RawMessageStreamEvent) -> JsonObject:
+        if isinstance(event, RawContentBlockDeltaEvent):
+            delta = event.delta
+            kind = delta.type
+            field = _DELTA_FIELDS.get(kind)
+            if field is not None:
+                return {
+                    "type": event.type,
+                    "index": event.index,
+                    "delta": {"type": kind, field: getattr(delta, field)},
+                }
+        elif isinstance(event, RawContentBlockStopEvent):
+            return {"type": event.type, "index": event.index}
+        elif isinstance(event, RawMessageStopEvent):
+            return {"type": event.type}
+        return cast(JsonObject, event.model_dump(exclude_none=True, warnings=False))
+
+    return read
+
+
 class AnthropicCompatibleProvider(RetryingProvider):
     """Stream a service that speaks the Anthropic Messages protocol.
 
@@ -806,29 +848,48 @@ class AnthropicCompatibleProvider(RetryingProvider):
         from anthropic import AnthropicError
 
         body = self._request_body(request)
-        # The request body is assembled as a dict, which the SDK's many typed overloads cannot match
-        # (they select on literal ``stream=True``), so the call is typed by what it returns here.
-        create = cast("Callable[..., Awaitable[AsyncStream[RawMessageStreamEvent]]]", self._client.messages.create)
         try:
-            return await self._first_byte(create(**body))
+            return await self._first_byte(self._send(body))
         except AnthropicError as error:
             if not self._forget_thinking(error, body):
                 raise self.status_error(error) from error
         # The refused request generated nothing, so sending it again without the blocks is safe.
         try:
-            return await self._first_byte(create(**self._request_body(request)))
+            return await self._first_byte(self._send(self._request_body(request)))
         except AnthropicError as error:
             raise self.status_error(error) from error
 
-    def _request_body(self, request: ModelRequest) -> JsonObject:
-        """Build the body of one request, with the service's own fields in ``extra_body``.
+    async def _send(self, body: JsonObject) -> AsyncStream[RawMessageStreamEvent]:
+        """Send one prepared Messages body through the SDK without its TypedDict transform.
 
-        Fields of the service's own go in the JSON body through ``extra_body``: the SDK rejects a
-        keyword it does not declare, and declares only what Anthropic itself reads.
+        ``messages.create(**body)`` walks the whole typed request — every message, content
+        block and tool schema — recursively before serializing it, which costs more than the
+        rest of request preparation on a long history. The body built here is already plain
+        JSON in the wire format, so the SDK's transport, authentication, error mapping and SSE
+        decoding are used directly; only the resource layer with its transform and its
+        deprecated-model warnings is skipped.
+        """
+        from anthropic import AsyncStream
+        from anthropic.types import Message, RawMessageStreamEvent
+
+        post = cast("Callable[..., Awaitable[AsyncStream[RawMessageStreamEvent]]]", self._client.post)
+        return await post(
+            "/v1/messages",
+            body=body,
+            cast_to=Message,
+            stream=True,
+            stream_cls=AsyncStream[RawMessageStreamEvent],
+        )
+
+    def _request_body(self, request: ModelRequest) -> JsonObject:
+        """Build the body of one request, with the service's own fields merged in last.
+
+        The body is sent as prepared JSON, so fields of the service's own and ``extra_body``
+        go straight into the top-level object, as the SDK's ``extra_body`` keyword merges them.
         """
         body = self._body(request)
         if extra := {**self.request_fields(request), **self.extra_body}:
-            body["extra_body"] = extra
+            body.update(extra)
         return body
 
     # -- the stream -------------------------------------------------------------------------------
@@ -933,14 +994,13 @@ class AnthropicCompatibleProvider(RetryingProvider):
         response = await self._open(request)
         await require_event_stream(response, self.provider_name)
         turn = _Turn()
+        read_event = _stream_event_reader()
         stream_error: JsonObject = {}
         events_seen = 0
         try:
             async for event in guard_idle(response, self.timeout):
                 events_seen += 1
-                for model_event in self._read_event(
-                    turn, cast(JsonObject, event.model_dump(exclude_none=True, warnings=False))
-                ):
+                for model_event in self._read_event(turn, read_event(event)):
                     yield model_event
         except AnthropicError as error:
             # An ``error`` event inside a 200 stream (an overloaded upstream, say) is raised by the
